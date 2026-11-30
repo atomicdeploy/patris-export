@@ -10,7 +10,7 @@
   },
   "devDependencies": {
     "esbuild": "^0.28.2",
-    "sass": "^1.105.1",
+    "sass": "^1.108.2",
     "vazirmatn": "^33.0.3"
   }
 }
