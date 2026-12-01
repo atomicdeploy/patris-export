@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/atomicdeploy/patris-export/pkg/canonical"
 )
@@ -83,7 +84,7 @@ func openSourceProductCreationsWithLifecycle(path string, binding *sourceLifecyc
 	}
 	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, sourceProductCreationsLimit+1))
-	if err != nil || len(data) > sourceProductCreationsLimit {
+	if err != nil || len(data) > sourceProductCreationsLimit || !uniqueSourceCreationJournalKeys(data) {
 		return nil, errSourceProductCreations
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -109,6 +110,56 @@ func openSourceProductCreationsWithLifecycle(path string, binding *sourceLifecyc
 		}
 	}
 	return journal, nil
+}
+
+// encoding/json's struct decoder accepts duplicate keys (including different
+// spellings of the same escaped key). A later null or state must not silently
+// replace an already-seen identity or an unconfirmed delivery on restart.
+func uniqueSourceCreationJournalKeys(data []byte) bool {
+	if !utf8.Valid(data) {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
+		return false
+	}
+	return uniqueSourceCreationJournalObject(dec, 1) && dec.Decode(new(any)) == io.EOF
+}
+
+func uniqueSourceCreationJournalObject(dec *json.Decoder, depth int) bool {
+	// Current journal schemas contain objects and scalars only (frozen
+	// event bytes are base64), with at most four object levels.
+	if depth > 4 {
+		return false
+	}
+	keys := make(map[string]struct{})
+	for dec.More() {
+		token, err := dec.Token()
+		key, ok := token.(string)
+		if _, duplicate := keys[key]; err != nil || !ok || duplicate {
+			return false
+		}
+		// Only `seen` has arbitrary, exact Product Code keys. Require schema
+		// member spellings elsewhere so case-folded aliases cannot overwrite.
+		if depth != 2 {
+			for _, c := range key {
+				if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+					return false
+				}
+			}
+		}
+		keys[key] = struct{}{}
+		value, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if delimiter, ok := value.(json.Delim); ok && (delimiter != '{' || !uniqueSourceCreationJournalObject(dec, depth+1)) {
+			return false
+		}
+	}
+	token, err := dec.Token()
+	return err == nil && token == json.Delim('}')
 }
 
 func validSourceProductCreations(state sourceProductCreationsState) bool {

@@ -152,7 +152,15 @@ func TestSourceProductLifecycleVerifiedAbsenceOnlyAndBoundedSameBytesReplay(t *t
 			return sourceLifecycleReply{}, context.DeadlineExceeded
 		}
 		probes++
-		return sourceLifecycleReply{Status: http.StatusNotFound, VerifiedAbsent: probes > 1}, nil
+		reply := sourceLifecycleReply{Status: http.StatusNotFound}
+		if probes > 1 {
+			var request sourceLifecycleRequest
+			if err := json.Unmarshal(raw, &request); err != nil {
+				t.Fatal(err)
+			}
+			reply.VerifiedAbsent = &sourceLifecycleAbsence{Scope: "fixture-wp", EventID: request.EventID, EventSHA256: request.EventSHA256}
+		}
+		return reply, nil
 	}}
 	outbox, now := lifecycleFixture(t, binding)
 	runLifecycleOnce(t, outbox, true)
@@ -169,6 +177,44 @@ func TestSourceProductLifecycleVerifiedAbsenceOnlyAndBoundedSameBytesReplay(t *t
 	entry := outbox.productCreations.state.Seen[lifecycleFixtureCode].Delivery
 	if entry.State != "held" || admits != lifecycleMaxAdmissions || probes != 4 {
 		t.Fatalf("exhausted retry did not hold: %s admissions=%d probes=%d", entry.State, admits, probes)
+	}
+}
+
+func TestSourceProductLifecycleAbsenceProofMustMatchReservation(t *testing.T) {
+	for name, invalidate := range map[string]func(*sourceLifecycleReply){
+		"wrong scope":  func(r *sourceLifecycleReply) { r.VerifiedAbsent.Scope = "another-wp" },
+		"wrong ID":     func(r *sourceLifecycleReply) { r.VerifiedAbsent.EventID = strings.Repeat("a", 64) },
+		"wrong hash":   func(r *sourceLifecycleReply) { r.VerifiedAbsent.EventSHA256 = strings.Repeat("a", 64) },
+		"wrong status": func(r *sourceLifecycleReply) { r.Status = http.StatusServiceUnavailable },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var admits, probes int
+			binding := &sourceLifecycleBinding{scope: "fixture-wp", exchange: func(_ context.Context, operation sourceLifecycleOperation, raw []byte) (sourceLifecycleReply, error) {
+				if operation == lifecycleAdmit {
+					admits++
+					return sourceLifecycleReply{}, context.DeadlineExceeded
+				}
+				probes++
+				var request sourceLifecycleRequest
+				if err := json.Unmarshal(raw, &request); err != nil {
+					t.Fatal(err)
+				}
+				reply := sourceLifecycleReply{Status: http.StatusNotFound,
+					VerifiedAbsent: &sourceLifecycleAbsence{Scope: "fixture-wp", EventID: request.EventID, EventSHA256: request.EventSHA256}}
+				invalidate(&reply)
+				return reply, nil
+			}}
+			outbox, now := lifecycleFixture(t, binding)
+			runLifecycleOnce(t, outbox, true)
+			for i := 0; i < lifecycleMaxStatusProbes; i++ {
+				*now = now.Add(6 * time.Minute)
+				runLifecycleOnce(t, outbox, true)
+			}
+			runLifecycleOnce(t, outbox, false)
+			if got := outbox.productCreations.state.Seen[lifecycleFixtureCode].Delivery.State; got != "held" || admits != 1 || probes != lifecycleMaxStatusProbes {
+				t.Fatalf("unmatched absence permitted replay or failed to hold: state=%s admissions=%d probes=%d", got, admits, probes)
+			}
+		})
 	}
 }
 
@@ -311,5 +357,49 @@ func TestSourceProductLifecycleStrictReceipts(t *testing.T) {
 		if _, ok := verifyLifecycleReceipt(record, lifecycleAdmit, r); ok {
 			t.Fatalf("invalid receipt confirmed admission: %s", body)
 		}
+	}
+}
+
+func TestSourceProductLifecycleRejectsDuplicateJournalKeys(t *testing.T) {
+	binding := &sourceLifecycleBinding{scope: "fixture-wp", exchange: func(context.Context, sourceLifecycleOperation, []byte) (sourceLifecycleReply, error) {
+		t.Fatal("opening a malformed journal called a transport")
+		return sourceLifecycleReply{}, nil
+	}}
+	outbox, _ := lifecycleFixture(t, binding)
+	path := outbox.productCreations.path
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := string(data)
+	prefix, ok := strings.CutSuffix(original, "}}")
+	if !ok {
+		t.Fatal("test expects a persisted seen map")
+	}
+	if _, err := openSourceProductCreationsWithLifecycle(path, binding); err != nil {
+		t.Fatalf("unmodified journal did not open: %v", err)
+	}
+	for name, invalid := range map[string]string{
+		// The escaped key resolves to the same exact Product Code. The second
+		// value must never replace a captured, still-unadmitted event with null.
+		"seen_null_overwrite": prefix + `,"\u003000002345":null}}`,
+		"state_overwrite":     strings.Replace(original, `"state":"pending"`, `"state":"held","state":"pending"`, 1),
+		"folded_state_alias":  strings.Replace(original, `"state":"pending"`, `"STATE":"held","state":"pending"`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if invalid == original {
+				t.Fatal("fixture did not introduce a duplicate key")
+			}
+			bad := filepath.Join(t.TempDir(), "duplicate.json")
+			if err := os.WriteFile(bad, []byte(invalid), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := openSourceProductCreationsWithLifecycle(bad, binding); !errors.Is(err, errSourceProductCreations) {
+				t.Fatalf("duplicate keys did not fail closed: %v", err)
+			}
+			if after, err := os.ReadFile(bad); err != nil || string(after) != invalid {
+				t.Fatalf("rejecting a journal rewrote it: %v", err)
+			}
+		})
 	}
 }
