@@ -22,20 +22,21 @@ import (
 )
 
 type Config struct {
-	Enabled              bool              `json:"enabled" yaml:"enabled" toml:"enabled"`
-	URL                  string            `json:"url,omitempty" yaml:"url,omitempty" toml:"url,omitempty"`
-	Method               string            `json:"method,omitempty" yaml:"method,omitempty" toml:"method,omitempty"`
-	Format               string            `json:"format,omitempty" yaml:"format,omitempty" toml:"format,omitempty"`
-	Mode                 string            `json:"mode,omitempty" yaml:"mode,omitempty" toml:"mode,omitempty"`
-	Initial              bool              `json:"initial" yaml:"initial" toml:"initial"`
-	AllowRaw             bool              `json:"allow_raw,omitempty" yaml:"allow_raw,omitempty" toml:"allow_raw,omitempty"`
-	RequireContract      bool              `json:"require_contract,omitempty" yaml:"require_contract,omitempty" toml:"require_contract,omitempty"`
-	Timeout              string            `json:"timeout,omitempty" yaml:"timeout,omitempty" toml:"timeout,omitempty"`
-	RetryAttempts        int               `json:"retry_attempts,omitempty" yaml:"retry_attempts,omitempty" toml:"retry_attempts,omitempty"`
-	RetryBackoff         string            `json:"retry_backoff,omitempty" yaml:"retry_backoff,omitempty" toml:"retry_backoff,omitempty"`
-	ProductSyncSecretEnv string            `json:"product_sync_secret_env,omitempty" yaml:"product_sync_secret_env,omitempty" toml:"product_sync_secret_env,omitempty"`
-	Headers              map[string]string `json:"headers,omitempty" yaml:"headers,omitempty" toml:"headers,omitempty"`
-	Command              []string          `json:"command,omitempty" yaml:"command,omitempty" toml:"command,omitempty"`
+	Enabled                 bool              `json:"enabled" yaml:"enabled" toml:"enabled"`
+	URL                     string            `json:"url,omitempty" yaml:"url,omitempty" toml:"url,omitempty"`
+	Method                  string            `json:"method,omitempty" yaml:"method,omitempty" toml:"method,omitempty"`
+	Format                  string            `json:"format,omitempty" yaml:"format,omitempty" toml:"format,omitempty"`
+	Mode                    string            `json:"mode,omitempty" yaml:"mode,omitempty" toml:"mode,omitempty"`
+	Initial                 bool              `json:"initial" yaml:"initial" toml:"initial"`
+	AllowRaw                bool              `json:"allow_raw,omitempty" yaml:"allow_raw,omitempty" toml:"allow_raw,omitempty"`
+	RequireContract         bool              `json:"require_contract,omitempty" yaml:"require_contract,omitempty" toml:"require_contract,omitempty"`
+	CaptureProductCreations bool              `json:"capture_product_creations,omitempty" yaml:"capture_product_creations,omitempty" toml:"capture_product_creations,omitempty"`
+	Timeout                 string            `json:"timeout,omitempty" yaml:"timeout,omitempty" toml:"timeout,omitempty"`
+	RetryAttempts           int               `json:"retry_attempts,omitempty" yaml:"retry_attempts,omitempty" toml:"retry_attempts,omitempty"`
+	RetryBackoff            string            `json:"retry_backoff,omitempty" yaml:"retry_backoff,omitempty" toml:"retry_backoff,omitempty"`
+	ProductSyncSecretEnv    string            `json:"product_sync_secret_env,omitempty" yaml:"product_sync_secret_env,omitempty" toml:"product_sync_secret_env,omitempty"`
+	Headers                 map[string]string `json:"headers,omitempty" yaml:"headers,omitempty" toml:"headers,omitempty"`
+	Command                 []string          `json:"command,omitempty" yaml:"command,omitempty" toml:"command,omitempty"`
 }
 
 // ProductSyncSecretHeader is the single reserved machine-credential header

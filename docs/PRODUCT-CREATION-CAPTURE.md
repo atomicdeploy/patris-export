@@ -1,0 +1,108 @@
+# Product creation capture (producer only)
+
+Patris Export can record the first time an eligible Product Code is observed
+after it has established a baseline. This is a source observation, not proof
+that another system created a product or that the source has a creation date.
+It does not treat the viewer's added rows, a manually dispatched snapshot, a
+stock change, a price change, or a replacement catalog snapshot as a creation.
+
+## Configuration and operation
+
+Keep `send_updates.capture_product_creations` off unless qualifying this lane.
+To capture on an isolated instance, set it to `true` in the existing authenticated
+canonical `send_updates` configuration. An explicit stable `canonical.source_id`,
+canonical hashes, the file watcher and the existing durable authenticated catalog
+delivery configuration are required. Changing the option or source ID requires
+a restart. There is no HTTP endpoint for this journal and this option does not
+deliver to n8n or any notification provider.
+
+1. The first complete, verified watcher snapshot silently seeds existing codes,
+   including categories, exclusions and quarantines. Resolving a protected code
+   later cannot turn it into a fresh creation.
+2. Subsequent watcher observations, including restart/overflow catch-up, record
+   newly observed exact product codes before the watcher can advance its catalog
+   baseline. A deleted/reappearing code does not become new again.
+   If a manual refresh advances the catalog baseline first, the real watcher
+   still records discovery without enqueueing another catalog delivery.
+3. Creation metadata is not coalesced with the active/latest catalog delivery
+   slots. A failure writing the journal is surfaced, not silently skipped. A
+   subsequent failure writing the catalog outbox does not duplicate a creation
+   if the observation is retried.
+
+The journal is the source outbox path with `.product-creations.json` appended.
+Its snapshot of lifetimes and events is replaced atomically. Keep it private and
+back it up with the existing outbox. Its namespace is bound to the exact source
+ID and dataset; do not use it for another company or reset it to clear a pending
+item. Binaries without this capture feature ignore the companion file and can
+still open the existing catalog outbox. A corrupt journal fails closed when
+capture is enabled. The journal has a size bound and no automatic eviction; observe the bound before
+qualifying a large dataset. If the source itself misses an intermediate product
+before it reaches any complete watcher snapshot, capture cannot reconstruct it.
+
+The release candidate uses `patris.source-product-creations/v2` for this
+companion file. If an earlier draft wrote a `v1` journal with prefixed IDs,
+capture startup fails with `source_product_creations_legacy_prefixed_ids`.
+It does not rewrite, strip prefixes, reset the baseline, or modify the catalog
+outbox. Preserve the file and keep this opt-in feature disabled until that
+journal is reconciled; with capture disabled, ordinary catalog delivery can
+continue without opening it.
+
+## Identity and acceptance
+
+The journal stores `event_id`, `source_revision`, `snapshot_event_id`, and
+`source_observed_at` against the exact Product Code in the source/dataset scope.
+It does not copy names, prices, stock, categories as product events, or order
+data. The `product.created` ID is exactly 64 lowercase SHA-256 hex characters,
+without a prefix. Hash the UTF-8 bytes from Go's `encoding/json` encoding of
+`["product.created", source_id, dataset, product_code]` as a JSON string array.
+This changes only the draft creation ID representation; `source_revision` and
+`snapshot_event_id` retain their existing formats. See the [shared identity
+vectors](../testdata/product-creation-identity-vectors.json) for exact tuple bytes,
+including leading zeros and Unicode/escape handling. Consumers should preserve
+the producer ID verbatim, not recompute or normalize it. Revision and timestamp
+are evidence and do not change the ID; Product Code is never converted to a
+number. The snapshot ID is evidence at capture, not a promise that that exact
+coalescible snapshot reached the receiver.
+
+The existing status response adds only `baseline_seeded` and `captured_count`
+under `source_delivery_outbox.product_creation_capture` when enabled. Captured
+does not mean a WooCommerce product was read back, queued to Codex, admitted by
+the broker, or accepted by a notification provider. These are separate receipts.
+Use the existing materializer and after-commit bridge for those downstream steps;
+do not create a second WooCommerce product from this journal or publish a shell.
+
+## Lifecycle handoff (source and fixtures only)
+
+Ordinary startup still uses capture-only `v2`, and no config setting installs a
+lifecycle transport. The reserved WordPress Events adapter owns authentication,
+signing, recipient capabilities, and scheduling. There is no Patris broker URL,
+new credential, direct provider call, or added server route. In the source
+fixtures, an explicitly bound receiver scope enables a `v3` journal. `v3` stores
+the exact UTF-8 event bytes (as base64) and their SHA-256 in the **same atomic
+write** as the newly seen Code. The `occurred_at` value is the local journal
+commit timestamp, not an asserted native database creation time; the original
+watcher observation is stored separately. Without authoritative Woo mapping,
+`product_id` and `public_url` are null. A retry or Woo mapping must not rewrite
+the frozen event to add either field or change its notification channel list.
+
+The source step accepts only an exact HTTP 202 admission receipt or an exact
+HTTP 200 status receipt for the original ID and byte hash. A timeout, generic
+success, invalid response, or failed receipt write leaves a status probe due;
+before calling the transport the source durably records the attempt. A retry
+after ambiguity is allowed only if the existing authenticated adapter explicitly
+attests 404 for that ID/hash. Generic route-not-found does not count. The source
+limits each event to three admission attempts and six status probes, backs off
+between attempts, and holds conflicts or exhausted events. Each call receives a
+five-second context deadline. `committed` records broker admission only; it is not
+proof of Woo materialization, a Codex wake, or provider delivery.
+
+There is no automatic conversion from a `v1` or `v2` capture journal to `v3`,
+rebaselining, or rebinding to a new receiver scope. Keep existing files for
+explicit reconciliation. To roll back a build with a `v3` journal, keep that
+journal and disable capture so the legacy binary can continue catalog delivery;
+only the reviewed same-scope adapter can resume the `v3` record. The original
+catalog outbox format and pending events are unaffected.
+
+This feature does not infer a Patris order/invoice or synthesize one from
+recent-sales aggregates. Keep WooCommerce and Patris order identities separate;
+Patris order/invoice emission requires its own authoritative source mapping.

@@ -699,6 +699,7 @@ func preserveBrowserProtectedConfig(cfg, protected appconfig.Config) appconfig.C
 	cfg.SendUpdates.URL = preserveBrowserURL(cfg.SendUpdates.URL, protected.SendUpdates.URL)
 	cfg.SendUpdates.Headers = protected.SendUpdates.Headers
 	cfg.SendUpdates.Command = protected.SendUpdates.Command
+	cfg.SendUpdates.CaptureProductCreations = protected.SendUpdates.CaptureProductCreations
 	cfg.Edge.TargetURL = preserveBrowserURL(cfg.Edge.TargetURL, protected.Edge.TargetURL)
 	cfg.Edge.Token = protected.Edge.Token
 	cfg.Extra = protected.Extra
@@ -914,6 +915,10 @@ func sourceDeliveryRuntimeKey(cfg appconfig.Config) string {
 func validateRuntimeConfigTransition(previous, current appconfig.Config, hadPrevious bool) error {
 	if hadPrevious && !sameRuntimeDatabasePath(previous.Database.Path, current.Database.Path) {
 		return fmt.Errorf("database.path cannot be changed while the server is running; restart with the desired source")
+	}
+	if hadPrevious && (previous.SendUpdates.CaptureProductCreations != current.SendUpdates.CaptureProductCreations ||
+		current.SendUpdates.CaptureProductCreations && previous.Canonical.SourceID != current.Canonical.SourceID) {
+		return fmt.Errorf("product creation capture and its source identity require a restart")
 	}
 	return nil
 }
@@ -2576,31 +2581,38 @@ func (s *Server) broadcastUpdateContext(ctx context.Context, observedAt ...time.
 	added, modified, deleted := changeSet.Counts()
 	log.Printf("📊 Broadcasting: %d added, %d modified, %d deleted", added, modified, deleted)
 	changed := added+modified+deleted > 0 || contractChanged
-	rawCanonicalDelivery := result.Raw && EventDeliveryRequiresWatch(s.Config())
+	cfg := s.Config()
+	rawCanonicalDelivery := result.Raw && EventDeliveryRequiresWatch(cfg)
 	if rawCanonicalDelivery {
 		deliveryResult, deliveryErr := s.freshCanonicalRecordResultContext(ctx)
 		if deliveryErr != nil {
 			s.recordPreDispatchFailure("update", "canonical_source_prepare", preparedAt, deliveryErr)
 			return deliveryErr
 		}
-		if err := s.dispatchUpdateEvent(sourceSnapshotEvent(deliveryResult, browserSafeURL(s.currentDBPath()), observed), preparedAt); err != nil {
+		if err := s.dispatchUpdateObservation(sourceSnapshotEvent(deliveryResult, browserSafeURL(s.currentDBPath()), observed), preparedAt, sourceEvent); err != nil {
 			go s.broadcastProcessInfo()
 			return err
 		}
-		s.commitRecordBaseline(result)
 	} else if changed {
 		if contractChanged && added+modified+deleted == 0 {
 			log.Printf("Catalog structure changed without product-row changes")
 		}
-		if err := s.dispatchUpdateAndCommitBaseline(result, sourceUpdateEvent(result, &changeSet, browserSafeURL(s.currentDBPath()), observed), preparedAt); err != nil {
+		if err := s.dispatchUpdateObservation(sourceUpdateEvent(result, &changeSet, browserSafeURL(s.currentDBPath()), observed), preparedAt, sourceEvent); err != nil {
 			// Keep the previous watcher baseline. The retained source observation
 			// retries without republishing local side effects.
 			go s.broadcastProcessInfo()
 			return err
 		}
-	} else {
-		s.commitRecordBaseline(result)
+	} else if sourceEvent && cfg.SendUpdates.CaptureProductCreations {
+		// A manual refresh can advance the shared viewer/catalog baseline before
+		// the file watcher runs. The real observation still owns source discovery.
+		if err := s.sourceDeliveryOutbox.captureUnchangedProductObservation(cfg, result.SyncEnvelope(nil), observed, time.Now()); err != nil {
+			s.recordPreDispatchFailure("update", "product_creation_capture", preparedAt, err)
+			go s.broadcastProcessInfo()
+			return err
+		}
 	}
+	s.commitRecordBaseline(result)
 
 	// The source revision is now durably captured (or there was no canonical
 	// change), so these process-local effects are emitted exactly once.
@@ -2697,7 +2709,7 @@ func (s *Server) dispatchSourceSnapshot(ctx context.Context, preparedAt time.Tim
 		}
 	}
 	event := sourceSnapshotEvent(deliveryResult, browserSafeURL(s.currentDBPath()), sourceObservationTime(preparedAt, observedAt))
-	if err := s.dispatchUpdateEvent(event, preparedAt); err != nil {
+	if err := s.dispatchUpdateObservation(event, preparedAt, len(observedAt) != 0 && !observedAt[0].IsZero()); err != nil {
 		return err
 	}
 	s.commitRecordBaseline(viewerResult)
@@ -2705,6 +2717,10 @@ func (s *Server) dispatchSourceSnapshot(ctx context.Context, preparedAt time.Tim
 }
 
 func (s *Server) dispatchUpdateEvent(event updateout.Event, preparedAt time.Time) error {
+	return s.dispatchUpdateObservation(event, preparedAt, false)
+}
+
+func (s *Server) dispatchUpdateObservation(event updateout.Event, preparedAt time.Time, filesystemObservation bool) error {
 	operationConfig := s.Config()
 	cfg := operationConfig.SendUpdates
 	if !cfg.Enabled {
@@ -2732,7 +2748,7 @@ func (s *Server) dispatchUpdateEvent(event updateout.Event, preparedAt time.Time
 	}
 	queuedAt := time.Now()
 	if durableReceiptLane && canonicalSourceDeliveryEvent(event) {
-		if err := s.sourceDeliveryOutbox.enqueue(operationConfig, event, preparedAt, queuedAt); err != nil {
+		if err := s.sourceDeliveryOutbox.enqueueWithObservation(operationConfig, event, preparedAt, queuedAt, filesystemObservation); err != nil {
 			s.recordPreDispatchFailure(event.Type, "outbox_persist", queuedAt, err)
 			log.Printf("Failed to persist source delivery before dispatch")
 			return err
@@ -3716,6 +3732,9 @@ func canonicalDeliveryConfigured(delivery updateout.Config) bool {
 // from silently running without source observation.
 func ValidateEventDeliveryWatch(watching bool, cfg appconfig.Config) error {
 	delivery := updateout.Normalize(cfg.SendUpdates)
+	if delivery.CaptureProductCreations && (!delivery.Enabled || !sourceDeliveryOutboxConfigured(delivery) || strings.TrimSpace(cfg.Canonical.SourceID) == "") {
+		return fmt.Errorf("product creation capture requires authenticated canonical source delivery and an explicit canonical.source_id")
+	}
 	if !delivery.Enabled || !canonicalDeliveryConfigured(delivery) {
 		return nil
 	}

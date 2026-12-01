@@ -1,0 +1,16 @@
+[
+  {
+    "source_id": "fixture-office",
+    "dataset": "kala.db",
+    "product_code": "000002345",
+    "tuple_json": "[\"product.created\",\"fixture-office\",\"kala.db\",\"000002345\"]",
+    "event_id": "88ed991a1620c5ef9febfe7799f43952b60db4454eec07627c5cb4ba1cb88aec"
+  },
+  {
+    "source_id": "fixture<office>&",
+    "dataset": "kala.db",
+    "product_code": "00\u06a9<\u2028\u2029>",
+    "tuple_json": "[\"product.created\",\"fixture\\u003coffice\\u003e\\u0026\",\"kala.db\",\"00\u06a9\\u003c\\u2028\\u2029\\u003e\"]",
+    "event_id": "316dbd8b8d07169890d4e2fee91faaeac0f34992b62f2e6b30cc502fa36694de"
+  }
+]

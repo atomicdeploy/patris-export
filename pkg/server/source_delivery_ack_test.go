@@ -13,13 +13,18 @@ import (
 
 func freshAckSnapshot(t *testing.T, products []canonical.Product, sourceID string) *canonical.Envelope {
 	t.Helper()
+	return ackSnapshotAt(t, products, sourceID, time.Now())
+}
+
+func ackSnapshotAt(t *testing.T, products []canonical.Product, sourceID string, at time.Time) *canonical.Envelope {
+	t.Helper()
 	rows := make([]map[string]interface{}, 0, len(products))
 	for _, product := range products {
 		rows = append(rows, map[string]interface{}{"Code": product.ProductCode, "name": product.Name, "ALLANBAR": 1})
 	}
 	cfg := canonical.DefaultConfig()
 	cfg.SourceID = sourceID
-	_, envelope, err := canonical.TransformContext(context.Background(), rows, "kala.db", cfg, nil, time.Now())
+	_, envelope, err := canonical.TransformContext(context.Background(), rows, "kala.db", cfg, nil, at)
 	if err != nil {
 		t.Fatal(err)
 	}

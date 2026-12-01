@@ -1,0 +1,350 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"maps"
+	"net/http"
+	"reflect"
+	"slices"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	lifecycleEventSchema      = "digitalogic.lifecycle.event.v1"
+	lifecycleAdmissionSchema  = "digitalogic.lifecycle.admission.v1"
+	lifecycleAdmissionReceipt = "digitalogic.lifecycle.admission-receipt.v1"
+	lifecycleStatusSchema     = "digitalogic.lifecycle.status.v1"
+	lifecycleStatusReceipt    = "digitalogic.lifecycle.status-receipt.v1"
+	lifecycleMaxEventBytes    = 16 << 10
+	lifecycleMaxReceiptBytes  = 4096
+	lifecycleMaxAdmissions    = 3
+	lifecycleMaxStatusProbes  = 6
+	lifecycleExchangeTimeout  = 5 * time.Second
+)
+
+// sourceLifecycleBinding is supplied only by the existing authorized WP
+// transport. No broker URL, credential, or provider destination exists here.
+type sourceLifecycleBinding struct {
+	scope    string
+	channels []string
+	exchange func(context.Context, sourceLifecycleOperation, []byte) (sourceLifecycleReply, error)
+}
+
+type sourceLifecycleOperation string
+
+const (
+	lifecycleAdmit  sourceLifecycleOperation = "admit"
+	lifecycleStatus sourceLifecycleOperation = "status"
+)
+
+type sourceLifecycleReply struct {
+	Status int
+	Body   []byte
+	// The verified, authenticated status adapter attests absence of this
+	// request's exact ID and hash. A proxy or disabled-route 404 is not proof.
+	VerifiedAbsent bool
+}
+
+func (binding *sourceLifecycleBinding) valid() bool {
+	return validLifecycleText(binding.scope) && binding.exchange != nil && validLifecycleChannels(binding.channels)
+}
+
+func validLifecycleText(value string) bool {
+	if !validDiscoveryKey(value) || !utf8.ValidString(value) {
+		return false
+	}
+	for _, r := range value {
+		if r < 32 || r == 127 {
+			return false
+		}
+	}
+	return true
+}
+
+func validLifecycleChannels(channels []string) bool {
+	for i, channel := range channels {
+		if (channel != "telegram" && channel != "bale" && channel != "ntfy") || slices.Contains(channels[:i], channel) {
+			return false
+		}
+	}
+	return true
+}
+
+type sourceLifecycleEvent struct {
+	Schema        string `json:"schema"`
+	EventID       string `json:"event_id"`
+	EventType     string `json:"event_type"`
+	Source        string `json:"source"`
+	SourceContext struct {
+		ID      string `json:"source_id"`
+		Dataset string `json:"dataset"`
+	} `json:"source_context"`
+	OccurredAt string `json:"occurred_at"`
+	Subject    struct {
+		Kind        string  `json:"kind"`
+		ProductID   *string `json:"product_id"`
+		ProductCode string  `json:"product_code"`
+	} `json:"subject"`
+	Cause struct {
+		Kind      string `json:"kind"`
+		ReceiptID string `json:"receipt_id"`
+	} `json:"cause"`
+	Generation string `json:"generation"`
+	Data       struct {
+		SourceRevision    string  `json:"source_revision"`
+		PublicURL         *string `json:"public_url"`
+		CreationBasis     string  `json:"creation_basis"`
+		CaptureSnapshotID string  `json:"capture_snapshot_id"`
+	} `json:"data"`
+	Channels []string `json:"notify_channels"`
+}
+
+func makeSourceLifecycleEvent(state sourceProductCreationsState, code string, record *sourceProductCreation, committedAt time.Time, channels []string) sourceLifecycleEvent {
+	event := sourceLifecycleEvent{
+		Schema: lifecycleEventSchema, EventID: record.EventID, EventType: "product.created", Source: "patris_export",
+		OccurredAt: committedAt.UTC().Format(time.RFC3339Nano), Generation: record.SourceRevision, Channels: append([]string{}, channels...),
+	}
+	event.SourceContext.ID, event.SourceContext.Dataset = state.SourceID, state.Dataset
+	event.Subject.Kind, event.Subject.ProductCode = "product", code
+	event.Cause.Kind, event.Cause.ReceiptID = "genuine_create", "patris-creation:"+record.EventID
+	event.Data.SourceRevision = record.SourceRevision
+	event.Data.CreationBasis, event.Data.CaptureSnapshotID = "post_baseline_first_appearance", record.SnapshotEventID
+	return event
+}
+
+type sourceLifecycleRecord struct {
+	EventBytes   []byte    `json:"event_bytes"`
+	EventSHA256  string    `json:"event_sha256"`
+	State        string    `json:"state"`
+	Admissions   int       `json:"admissions"`
+	StatusProbes int       `json:"status_probes"`
+	NextAt       time.Time `json:"next_at"`
+	Notification string    `json:"notification_state,omitempty"`
+}
+
+func lifecycleHash(data []byte) string {
+	digest := sha256.Sum256(data)
+	return hex.EncodeToString(digest[:])
+}
+
+func newSourceLifecycleRecord(state sourceProductCreationsState, code string, record *sourceProductCreation, at time.Time, channels []string) *sourceLifecycleRecord {
+	body, _ := json.Marshal(makeSourceLifecycleEvent(state, code, record, at, channels))
+	return &sourceLifecycleRecord{EventBytes: body, EventSHA256: lifecycleHash(body), State: "pending"}
+}
+
+func (entry *sourceLifecycleRecord) valid(state sourceProductCreationsState, code string, record *sourceProductCreation) bool {
+	if entry == nil || entry.Admissions < 0 || entry.Admissions > lifecycleMaxAdmissions || entry.StatusProbes < 0 || entry.StatusProbes > lifecycleMaxStatusProbes ||
+		!validLifecycleText(code) || !validLifecycleText(state.SourceID) || !validLifecycleText(state.Dataset) ||
+		len(entry.EventBytes) == 0 || len(entry.EventBytes) > lifecycleMaxEventBytes || lifecycleHash(entry.EventBytes) != entry.EventSHA256 {
+		return false
+	}
+	var event sourceLifecycleEvent
+	dec := json.NewDecoder(bytes.NewReader(entry.EventBytes))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&event) != nil || dec.Decode(new(any)) != io.EOF || !validLifecycleChannels(event.Channels) {
+		return false
+	}
+	at, err := time.Parse(time.RFC3339Nano, event.OccurredAt)
+	// Verify the persisted hash and projection, never regenerate the bytes
+	// that were used to identify an admission to the broker.
+	if err != nil || at.Unix() <= 0 || at.Before(record.ObservedAt) || !reflect.DeepEqual(event, makeSourceLifecycleEvent(state, code, record, at, event.Channels)) {
+		return false
+	}
+	switch entry.State {
+	case "pending":
+		return entry.Notification == "" && entry.Admissions < lifecycleMaxAdmissions
+	case "probing":
+		return entry.Notification == "" && entry.Admissions > 0
+	case "held":
+		return entry.Notification == "" && entry.Admissions > 0 && entry.NextAt.IsZero()
+	case "committed":
+		return entry.Admissions > 0 && entry.NextAt.IsZero() && lifecycleNotificationValid(entry.Notification, len(event.Channels) != 0, lifecycleStatus)
+	default:
+		return false
+	}
+}
+
+type sourceLifecycleRequest struct {
+	Schema      string `json:"schema"`
+	EventID     string `json:"event_id"`
+	EventSHA256 string `json:"event_sha256"`
+	// encoding/json encodes []byte as standard base64, preserving every byte.
+	EventBytes []byte `json:"event_base64,omitempty"`
+}
+
+func lifecycleRequest(record *sourceProductCreation, operation sourceLifecycleOperation) []byte {
+	request := sourceLifecycleRequest{Schema: lifecycleStatusSchema, EventID: record.EventID, EventSHA256: record.Delivery.EventSHA256}
+	if operation == lifecycleAdmit {
+		request.Schema, request.EventBytes = lifecycleAdmissionSchema, record.Delivery.EventBytes
+	}
+	encoded, _ := json.Marshal(request)
+	return encoded
+}
+
+func lifecycleNotificationValid(notification string, hasChannels bool, operation sourceLifecycleOperation) bool {
+	if !hasChannels {
+		return notification == "not_required"
+	}
+	switch notification {
+	case "pending", "blocked":
+		return true
+	case "delivering", "partial", "delivered", "uncertain", "failed":
+		return operation == lifecycleStatus
+	default:
+		return false
+	}
+}
+
+// Check the closed flat receipt, rejecting duplicate fields as well as unknown
+// or missing names before any identity is considered confirmed.
+func lifecycleReceiptFields(body []byte) map[string]json.RawMessage {
+	if len(body) == 0 || len(body) > lifecycleMaxReceiptBytes || !utf8.Valid(body) {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
+		return nil
+	}
+	fields := make(map[string]json.RawMessage)
+	for dec.More() {
+		token, err := dec.Token()
+		key, ok := token.(string)
+		if err != nil || !ok || fields[key] != nil {
+			return nil
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil
+		}
+		fields[key] = value
+	}
+	if token, err := dec.Token(); err != nil || token != json.Delim('}') || dec.Decode(new(any)) != io.EOF {
+		return nil
+	}
+	return fields
+}
+
+func verifyLifecycleReceipt(record *sourceProductCreation, operation sourceLifecycleOperation, reply sourceLifecycleReply) (string, bool) {
+	wantStatus, wantSchema, wantFields := http.StatusOK, lifecycleStatusReceipt, 6
+	if operation == lifecycleAdmit {
+		wantStatus, wantSchema, wantFields = http.StatusAccepted, lifecycleAdmissionReceipt, 7
+	}
+	if reply.Status != wantStatus {
+		return "", false
+	}
+	fields := lifecycleReceiptFields(reply.Body)
+	if len(fields) != wantFields {
+		return "", false
+	}
+	stringField := func(key string) string {
+		var value string
+		_ = json.Unmarshal(fields[key], &value)
+		return value
+	}
+	if stringField("schema") != wantSchema || !bytes.Equal(fields["ok"], []byte("true")) ||
+		stringField("event_id") != record.EventID || stringField("event_sha256") != record.Delivery.EventSHA256 || stringField("admission_state") != "committed" {
+		return "", false
+	}
+	if operation == lifecycleAdmit && stringField("disposition") != "admitted" && stringField("disposition") != "duplicate" {
+		return "", false
+	}
+	var event sourceLifecycleEvent
+	if json.Unmarshal(record.Delivery.EventBytes, &event) != nil {
+		return "", false
+	}
+	notification := stringField("notification_state")
+	return notification, lifecycleNotificationValid(notification, len(event.Channels) != 0, operation)
+}
+
+// processProductLifecycleOnce is deliberately not called by the running
+// catalog worker. The private WP owner must supply and review the binding
+// before scheduling it. Tests supply a purely in-process binding.
+func (outbox *sourceDeliveryOutbox) processProductLifecycleOnce(ctx context.Context) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	outbox.mu.Lock()
+	journal := outbox.productCreations
+	if journal == nil || journal.lifecycle == nil || outbox.lifecycleInFlight {
+		outbox.mu.Unlock()
+		return false, nil
+	}
+	now := outbox.now().UTC()
+	var code string
+	for key, record := range journal.state.Seen {
+		if record == nil || record.Delivery.NextAt.After(now) || (record.Delivery.State != "pending" && record.Delivery.State != "probing") {
+			continue
+		}
+		if code == "" || key < code {
+			code = key
+		}
+	}
+	if code == "" {
+		outbox.mu.Unlock()
+		return false, nil
+	}
+	record := *journal.state.Seen[code]
+	delivery := *record.Delivery
+	record.Delivery = &delivery
+	operation := lifecycleStatus
+	if delivery.State == "pending" {
+		operation = lifecycleAdmit
+		delivery.State, delivery.Admissions = "probing", delivery.Admissions+1
+	} else if delivery.StatusProbes == lifecycleMaxStatusProbes {
+		delivery.State, delivery.NextAt = "held", time.Time{}
+		err := journal.replaceLifecycleRecord(code, &record)
+		outbox.mu.Unlock()
+		return err == nil, err
+	} else {
+		delivery.StatusProbes++
+	}
+	// An interrupted reservation resumes with status, never another blind POST.
+	delivery.NextAt = time.Time{}
+	if err := journal.replaceLifecycleRecord(code, &record); err != nil {
+		outbox.mu.Unlock()
+		return false, err
+	}
+	outbox.lifecycleInFlight = true
+	outbox.mu.Unlock()
+
+	bounded, cancel := context.WithTimeout(ctx, lifecycleExchangeTimeout)
+	reply, exchangeErr := journal.lifecycle.exchange(bounded, operation, lifecycleRequest(&record, operation))
+	cancel()
+
+	outbox.mu.Lock()
+	defer outbox.mu.Unlock()
+	defer func() { outbox.lifecycleInFlight = false }()
+	// The reserved copy is already in journal.state. Never mutate it in place:
+	// on a receipt write failure the next run must still probe.
+	result := delivery
+	if notification, ok := verifyLifecycleReceipt(&record, operation, reply); exchangeErr == nil && ok {
+		result.State, result.Notification = "committed", notification
+	} else if exchangeErr == nil && reply.Status == http.StatusConflict {
+		result.State = "held"
+	} else if operation == lifecycleStatus && exchangeErr == nil && reply.Status == http.StatusNotFound && reply.VerifiedAbsent {
+		result.State = "held"
+		if result.Admissions < lifecycleMaxAdmissions && result.StatusProbes < lifecycleMaxStatusProbes {
+			result.State = "pending"
+		}
+	} else if result.StatusProbes >= lifecycleMaxStatusProbes {
+		result.State = "held"
+	}
+	if result.State == "pending" || result.State == "probing" {
+		result.NextAt = outbox.now().UTC().Add(outbox.retryDelay(result.Admissions + result.StatusProbes))
+	}
+	record.Delivery = &result
+	return true, journal.replaceLifecycleRecord(code, &record)
+}
+
+func (journal *sourceProductCreations) replaceLifecycleRecord(code string, record *sourceProductCreation) error {
+	candidate := journal.state
+	candidate.Seen = maps.Clone(candidate.Seen)
+	candidate.Seen[code] = record
+	return journal.persist(candidate)
+}
