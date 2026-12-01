@@ -22,6 +22,8 @@ deliver to n8n or any notification provider.
 2. Subsequent watcher observations, including restart/overflow catch-up, record
    newly observed exact product codes before the watcher can advance its catalog
    baseline. A deleted/reappearing code does not become new again.
+   If a manual refresh advances the catalog baseline first, the real watcher
+   still records discovery without enqueueing another catalog delivery.
 3. Creation metadata is not coalesced with the active/latest catalog delivery
    slots. A failure writing the journal is surfaced, not silently skipped. A
    subsequent failure writing the catalog outbox does not duplicate a creation

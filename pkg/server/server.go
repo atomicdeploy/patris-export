@@ -2581,7 +2581,8 @@ func (s *Server) broadcastUpdateContext(ctx context.Context, observedAt ...time.
 	added, modified, deleted := changeSet.Counts()
 	log.Printf("📊 Broadcasting: %d added, %d modified, %d deleted", added, modified, deleted)
 	changed := added+modified+deleted > 0 || contractChanged
-	rawCanonicalDelivery := result.Raw && EventDeliveryRequiresWatch(s.Config())
+	cfg := s.Config()
+	rawCanonicalDelivery := result.Raw && EventDeliveryRequiresWatch(cfg)
 	if rawCanonicalDelivery {
 		deliveryResult, deliveryErr := s.freshCanonicalRecordResultContext(ctx)
 		if deliveryErr != nil {
@@ -2599,6 +2600,14 @@ func (s *Server) broadcastUpdateContext(ctx context.Context, observedAt ...time.
 		if err := s.dispatchUpdateObservation(sourceUpdateEvent(result, &changeSet, browserSafeURL(s.currentDBPath()), observed), preparedAt, sourceEvent); err != nil {
 			// Keep the previous watcher baseline. The retained source observation
 			// retries without republishing local side effects.
+			go s.broadcastProcessInfo()
+			return err
+		}
+	} else if sourceEvent && cfg.SendUpdates.CaptureProductCreations {
+		// A manual refresh can advance the shared viewer/catalog baseline before
+		// the file watcher runs. The real observation still owns source discovery.
+		if err := s.sourceDeliveryOutbox.captureUnchangedProductObservation(cfg, result.SyncEnvelope(nil), observed, time.Now()); err != nil {
+			s.recordPreDispatchFailure("update", "product_creation_capture", preparedAt, err)
 			go s.broadcastProcessInfo()
 			return err
 		}

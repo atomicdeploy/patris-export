@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -122,7 +123,27 @@ func TestSourceProductCreationsOutliveCatalogCoalescingAndRestart(t *testing.T) 
 	}
 	firstAt := seedAt.Add(time.Millisecond)
 	source.rows = []map[string]interface{}{old, newItem}
+	// An embedded client can refresh after the file changes but before the
+	// debounced filesystem callback. It may advance the viewer/catalog
+	// baseline, but only the watcher may capture a creation.
+	if err := s.broadcastUpdateContext(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(outbox.productCreations.state.Seen) != 1 || outbox.state.Latest == nil {
+		t.Fatal("manual refresh either captured a creation or did not advance catalog delivery")
+	}
+	manualLatest := outbox.state.Latest
+	journalPath := outbox.productCreations.path
+	outbox.productCreations.path = filepath.Join(outbox.path, "blocked-product-creations.json")
+	err = s.handleSourceWatchEvent(watcher.Event{Path: s.dbPath, Reason: watcher.EventChange, ObservedAt: firstAt})
+	outbox.productCreations.path = journalPath
+	if !errors.Is(err, errSourceProductCreations) || outbox.state.Latest != manualLatest || len(outbox.productCreations.state.Seen) != 1 {
+		t.Fatalf("failed watcher capture did not leave the observation retryable: %v", err)
+	}
 	observe(watcher.EventChange, firstAt)
+	if outbox.state.Latest != manualLatest {
+		t.Fatal("watcher duplicated the catalog delivery already queued by the refresh")
+	}
 	first := outbox.productCreations.state.Seen["000002345"]
 	if first == nil || !first.ObservedAt.Equal(firstAt) || first.EventID != sourceProductCreationID("patris-office", "kala.db", "000002345") {
 		t.Fatalf("creation was not captured exactly: %#v", first)

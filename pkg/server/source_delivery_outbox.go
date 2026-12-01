@@ -140,13 +140,10 @@ func (outbox *sourceDeliveryOutbox) enqueueWithObservation(cfg appconfig.Config,
 	outbox.mu.Lock()
 	defer outbox.mu.Unlock()
 	if filesystemObservation && cfg.SendUpdates.CaptureProductCreations {
-		if outbox.productCreations == nil || event.SnapshotContract.Source.ID != cfg.Canonical.SourceID {
-			return errSourceProductCreations
-		}
 		// Both observations share the existing source lane, but only the catalog
 		// slot may coalesce. A retry after successful creation persistence is
 		// safe even if writing the catalog outbox subsequently fails.
-		if err := outbox.productCreations.observeAt(event.SnapshotContract, event.Contract.DeletedCodes, entry.SourceObservedAt, entry.QueuedAt); err != nil {
+		if err := outbox.captureProductObservationLocked(cfg, event.SnapshotContract, event.Contract.DeletedCodes, entry.SourceObservedAt, entry.QueuedAt); err != nil {
 			return err
 		}
 	}
@@ -202,6 +199,27 @@ func (outbox *sourceDeliveryOutbox) enqueueWithObservation(cfg appconfig.Config,
 	}
 	outbox.signal()
 	return nil
+}
+
+// Capture a genuine watcher observation whose catalog revision has already
+// been seen by a manual reader. Do not enqueue or modify a catalog delivery.
+func (outbox *sourceDeliveryOutbox) captureUnchangedProductObservation(cfg appconfig.Config, snapshot *canonical.Envelope, observedAt, queuedAt time.Time) error {
+	if outbox == nil || !cfg.SendUpdates.CaptureProductCreations || sourceDeliveryDestinationKey(cfg) == "" {
+		return errSourceProductCreations
+	}
+	if err := validateSourceDeliveryContracts(snapshot, snapshot); err != nil {
+		return err
+	}
+	outbox.mu.Lock()
+	defer outbox.mu.Unlock()
+	return outbox.captureProductObservationLocked(cfg, snapshot, nil, observedAt, queuedAt)
+}
+
+func (outbox *sourceDeliveryOutbox) captureProductObservationLocked(cfg appconfig.Config, snapshot *canonical.Envelope, deleted []canonical.Tombstone, observedAt, queuedAt time.Time) error {
+	if outbox.productCreations == nil || snapshot.Source.ID != cfg.Canonical.SourceID {
+		return errSourceProductCreations
+	}
+	return outbox.productCreations.observeAt(snapshot, deleted, observedAt, queuedAt)
 }
 
 func sourceDeliveryOutboxEntryForEvent(event updateout.Event, transmitted *canonical.Envelope, preparedAt, queuedAt time.Time) (*sourceDeliveryOutboxEntry, error) {
