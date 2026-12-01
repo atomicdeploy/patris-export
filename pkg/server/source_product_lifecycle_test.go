@@ -1,0 +1,315 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/atomicdeploy/patris-export/pkg/canonical"
+	"github.com/atomicdeploy/patris-export/pkg/recordpipe"
+)
+
+const lifecycleFixtureCode = "000002345"
+const lifecycleFixtureID = "88ed991a1620c5ef9febfe7799f43952b60db4454eec07627c5cb4ba1cb88aec"
+
+func lifecycleFixture(t *testing.T, binding *sourceLifecycleBinding) (*sourceDeliveryOutbox, *time.Time) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "outbox.json")
+	s, _, cfg := sourceDeliveryOutboxTestServer(t, path)
+	cfg.SendUpdates.CaptureProductCreations = true
+	cfg.Canonical.SourceID = "fixture-office"
+	if err := s.config.Replace(cfg); err != nil {
+		t.Fatal(err)
+	}
+	outbox, err := newSourceDeliveryOutboxWithLifecycle(s, path, binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 1, 12, 0, 0, 123456789, time.UTC)
+	outbox.now = func() time.Time { return now }
+	observe := func(products ...canonical.Product) {
+		t.Helper()
+		snapshot := ackSnapshotAt(t, products, cfg.Canonical.SourceID, now)
+		event := sourceSnapshotEvent(recordpipe.Result{Contract: snapshot}, "kala.db", now.Add(-time.Millisecond))
+		if err := outbox.enqueueWithObservation(cfg, event, now, now, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe(canonical.Product{ProductCode: "100001987"})
+	observe(canonical.Product{ProductCode: "100001987"}, canonical.Product{ProductCode: lifecycleFixtureCode})
+	return outbox, &now
+}
+
+func fixtureLifecycleReceipt(t *testing.T, operation sourceLifecycleOperation, raw []byte, notification string) sourceLifecycleReply {
+	t.Helper()
+	var request sourceLifecycleRequest
+	if err := json.Unmarshal(raw, &request); err != nil {
+		t.Fatal(err)
+	}
+	schema, status := lifecycleStatusReceipt, http.StatusOK
+	if operation == lifecycleAdmit {
+		schema, status = lifecycleAdmissionReceipt, http.StatusAccepted
+	}
+	fields := map[string]any{"schema": schema, "ok": true, "event_id": request.EventID, "event_sha256": request.EventSHA256, "admission_state": "committed", "notification_state": notification}
+	if operation == lifecycleAdmit {
+		fields["disposition"] = "duplicate"
+	}
+	body, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sourceLifecycleReply{Status: status, Body: body}
+}
+
+func runLifecycleOnce(t *testing.T, outbox *sourceDeliveryOutbox, wantWork bool) {
+	t.Helper()
+	worked, err := outbox.processProductLifecycleOnce(context.Background())
+	if err != nil || worked != wantWork {
+		t.Fatalf("lifecycle work=%v, error=%v; want work=%v", worked, err, wantWork)
+	}
+}
+
+func TestSourceProductLifecycleFrozenOriginalAndStatusAfterRestart(t *testing.T) {
+	var original []byte
+	calls := 0
+	binding := &sourceLifecycleBinding{scope: "fixture-wp", exchange: func(ctx context.Context, operation sourceLifecycleOperation, raw []byte) (sourceLifecycleReply, error) {
+		calls++
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > lifecycleExchangeTimeout {
+			t.Fatal("transport was not time-bounded")
+		}
+		if calls == 1 {
+			if operation != lifecycleAdmit {
+				t.Fatalf("first operation=%s", operation)
+			}
+			original = bytes.Clone(raw)
+			return sourceLifecycleReply{Status: http.StatusOK}, nil // Generic response is not a receipt.
+		}
+		if operation != lifecycleStatus || bytes.Contains(raw, []byte("event_base64")) {
+			t.Fatalf("unknown admission was not reconciled with an exact bounded status request: %s", raw)
+		}
+		reply := fixtureLifecycleReceipt(t, operation, raw, "not_required")
+		if calls == 2 {
+			reply.Body = bytes.Replace(reply.Body, []byte(lifecycleFixtureID), []byte(strings.Repeat("a", 64)), 1)
+		}
+		return reply, nil
+	}}
+	outbox, now := lifecycleFixture(t, binding)
+	journal := outbox.productCreations
+	before := journal.state.Seen[lifecycleFixtureCode]
+	if before == nil || before.EventID != lifecycleFixtureID {
+		t.Fatalf("wrong durable producer ID: %#v", before)
+	}
+	catalogBefore, err := os.ReadFile(outbox.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runLifecycleOnce(t, outbox, true)
+	runLifecycleOnce(t, outbox, false) // Persisted backoff, even before restart.
+	reopened, err := newSourceDeliveryOutboxWithLifecycle(outbox.server, outbox.path, binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened.now = outbox.now
+	*now = now.Add(time.Minute)
+	runLifecycleOnce(t, reopened, true)
+	if got := reopened.productCreations.state.Seen[lifecycleFixtureCode].Delivery.State; got != "probing" {
+		t.Fatalf("wrong ID proved admission: state=%s", got)
+	}
+	*now = now.Add(time.Minute)
+	runLifecycleOnce(t, reopened, true)
+	runLifecycleOnce(t, reopened, false)
+	final := reopened.productCreations.state.Seen[lifecycleFixtureCode].Delivery
+	if final.State != "committed" || final.Notification != "not_required" || final.Admissions != 1 || final.StatusProbes != 2 || calls != 3 ||
+		!bytes.Equal(before.Delivery.EventBytes, final.EventBytes) || before.Delivery.EventSHA256 != final.EventSHA256 {
+		t.Fatalf("state/identity drift: %#v; calls=%d", final, calls)
+	}
+	if catalog, err := os.ReadFile(outbox.path); err != nil || !bytes.Equal(catalogBefore, catalog) {
+		t.Fatalf("lifecycle modified the existing catalog outbox: %v", err)
+	}
+	// This exact Go-produced wrapper is used by the frozen independent parser
+	// in a source-only compatibility check. It contains only synthetic data.
+	t.Logf("LIFECYCLE_FIXTURE_WRAPPER %s", original)
+}
+
+func TestSourceProductLifecycleVerifiedAbsenceOnlyAndBoundedSameBytesReplay(t *testing.T) {
+	var original []byte
+	var admits, probes int
+	binding := &sourceLifecycleBinding{scope: "fixture-wp", exchange: func(_ context.Context, operation sourceLifecycleOperation, raw []byte) (sourceLifecycleReply, error) {
+		if operation == lifecycleAdmit {
+			admits++
+			if original == nil {
+				original = bytes.Clone(raw)
+			} else if !bytes.Equal(original, raw) {
+				t.Fatal("retry changed original event bytes or identity")
+			}
+			return sourceLifecycleReply{}, context.DeadlineExceeded
+		}
+		probes++
+		return sourceLifecycleReply{Status: http.StatusNotFound, VerifiedAbsent: probes > 1}, nil
+	}}
+	outbox, now := lifecycleFixture(t, binding)
+	runLifecycleOnce(t, outbox, true)
+	*now = now.Add(6 * time.Minute)
+	runLifecycleOnce(t, outbox, true)
+	if entry := outbox.productCreations.state.Seen[lifecycleFixtureCode].Delivery; entry.State != "probing" || entry.Admissions != 1 {
+		t.Fatal("a generic 404 made the event eligible for re-admission")
+	}
+	for i := 0; i < 6; i++ {
+		*now = now.Add(6 * time.Minute)
+		wantWork := i < 5
+		runLifecycleOnce(t, outbox, wantWork)
+	}
+	entry := outbox.productCreations.state.Seen[lifecycleFixtureCode].Delivery
+	if entry.State != "held" || admits != lifecycleMaxAdmissions || probes != 4 {
+		t.Fatalf("exhausted retry did not hold: %s admissions=%d probes=%d", entry.State, admits, probes)
+	}
+}
+
+func TestSourceProductLifecycleReceiptWriteFailureResumesStatus(t *testing.T) {
+	var outbox *sourceDeliveryOutbox
+	var journalPath string
+	var calls int
+	binding := &sourceLifecycleBinding{scope: "fixture-wp", channels: []string{"telegram"}, exchange: func(_ context.Context, operation sourceLifecycleOperation, raw []byte) (sourceLifecycleReply, error) {
+		calls++
+		if calls == 1 {
+			outbox.productCreations.path = filepath.Join(outbox.path, "blocked.json")
+			return fixtureLifecycleReceipt(t, operation, raw, "pending"), nil
+		}
+		if operation != lifecycleStatus {
+			t.Fatal("receipt write failure caused blind replay")
+		}
+		return fixtureLifecycleReceipt(t, operation, raw, "uncertain"), nil
+	}}
+	outbox, _ = lifecycleFixture(t, binding)
+	journalPath = outbox.productCreations.path
+	if _, err := outbox.processProductLifecycleOnce(context.Background()); !errors.Is(err, errSourceProductCreations) {
+		t.Fatalf("receipt write error=%v", err)
+	}
+	outbox.productCreations.path = journalPath
+	outbox, err := newSourceDeliveryOutboxWithLifecycle(outbox.server, outbox.path, binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runLifecycleOnce(t, outbox, true)
+	if got := outbox.productCreations.state.Seen[lifecycleFixtureCode].Delivery; got.State != "committed" || got.Notification != "uncertain" || got.Admissions != 1 {
+		t.Fatalf("status was not kept separate from provider delivery: %#v", got)
+	}
+}
+
+func TestSourceProductLifecycleProbeLimitAndInFlightReservation(t *testing.T) {
+	var admissions, probes int
+	entered := make(chan struct{})
+	binding := &sourceLifecycleBinding{scope: "fixture-wp", exchange: func(ctx context.Context, operation sourceLifecycleOperation, _ []byte) (sourceLifecycleReply, error) {
+		if operation == lifecycleAdmit {
+			admissions++
+			close(entered)
+			<-ctx.Done()
+			return sourceLifecycleReply{}, ctx.Err()
+		}
+		probes++
+		return sourceLifecycleReply{Status: http.StatusServiceUnavailable}, nil
+	}}
+	outbox, now := lifecycleFixture(t, binding)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		worked, err := outbox.processProductLifecycleOnce(ctx)
+		if err == nil && !worked {
+			err = errors.New("initial admission was not reserved")
+		}
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("transport was not called")
+	}
+	runLifecycleOnce(t, outbox, false)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < lifecycleMaxStatusProbes; i++ {
+		*now = now.Add(6 * time.Minute)
+		runLifecycleOnce(t, outbox, true)
+	}
+	runLifecycleOnce(t, outbox, false)
+	if got := outbox.productCreations.state.Seen[lifecycleFixtureCode].Delivery.State; got != "held" || admissions != 1 || probes != lifecycleMaxStatusProbes {
+		t.Fatalf("unresolved outcomes were silently retried: %s admissions=%d probes=%d", got, admissions, probes)
+	}
+}
+
+func TestSourceProductLifecycleNoMigrationOrRebinding(t *testing.T) {
+	binding := &sourceLifecycleBinding{scope: "fixture-wp", exchange: func(context.Context, sourceLifecycleOperation, []byte) (sourceLifecycleReply, error) {
+		t.Fatal("unconfigured or wrong-scope outbox called a transport")
+		return sourceLifecycleReply{}, nil
+	}}
+	captureOnly, _ := lifecycleFixture(t, nil)
+	v3, _ := lifecycleFixture(t, binding)
+	runLifecycleOnce(t, captureOnly, false)
+	wrong := *binding
+	wrong.scope = "other-receiver"
+	for _, candidate := range []struct {
+		outbox  *sourceDeliveryOutbox
+		binding *sourceLifecycleBinding
+	}{{captureOnly, binding}, {v3, nil}, {v3, &wrong}} {
+		path := candidate.outbox.productCreations.path
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := newSourceDeliveryOutboxWithLifecycle(candidate.outbox.server, candidate.outbox.path, candidate.binding); !errors.Is(err, errSourceProductLifecycleScope) {
+			t.Fatalf("existing journal was rebound or migrated: %v", err)
+		}
+		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("rebind changed previously committed state: %v", err)
+		}
+	}
+	before, err := os.ReadFile(v3.productCreations.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := v3.server.Config()
+	cfg.SendUpdates.CaptureProductCreations = false
+	if err := v3.server.config.Replace(cfg); err != nil {
+		t.Fatal(err)
+	}
+	rolledBack, err := newSourceDeliveryOutbox(v3.server, v3.path)
+	if err != nil || rolledBack.productCreations != nil || rolledBack.state.Active == nil || rolledBack.state.Latest == nil {
+		t.Fatalf("rollback did not retain the ordinary active/latest outbox: %v", err)
+	}
+	if after, err := os.ReadFile(v3.productCreations.path); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("capture-disabled rollback changed the v3 file: %v", err)
+	}
+}
+
+func TestSourceProductLifecycleStrictReceipts(t *testing.T) {
+	binding := &sourceLifecycleBinding{scope: "fixture-wp", exchange: func(context.Context, sourceLifecycleOperation, []byte) (sourceLifecycleReply, error) {
+		return sourceLifecycleReply{}, nil
+	}}
+	outbox, _ := lifecycleFixture(t, binding)
+	record := outbox.productCreations.state.Seen[lifecycleFixtureCode]
+	r := fixtureLifecycleReceipt(t, lifecycleAdmit, lifecycleRequest(record, lifecycleAdmit), "not_required")
+	if _, ok := verifyLifecycleReceipt(record, lifecycleAdmit, r); !ok {
+		t.Fatal("exact receipt rejected")
+	}
+	for _, body := range [][]byte{
+		append([]byte(`{"ok":true,`), r.Body[1:]...),
+		append(bytes.Clone(r.Body), []byte(`true`)...),
+		bytes.Replace(r.Body, []byte(record.Delivery.EventSHA256), []byte(strings.Repeat("b", 64)), 1),
+		bytes.Replace(r.Body, []byte(`"not_required"`), []byte(`"pending"`), 1),
+	} {
+		r.Body = body
+		if _, ok := verifyLifecycleReceipt(record, lifecycleAdmit, r); ok {
+			t.Fatalf("invalid receipt confirmed admission: %s", body)
+		}
+	}
+}

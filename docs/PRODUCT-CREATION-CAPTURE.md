@@ -69,7 +69,38 @@ the broker, or accepted by a notification provider. These are separate receipts.
 Use the existing materializer and after-commit bridge for those downstream steps;
 do not create a second WooCommerce product from this journal or publish a shell.
 
-The authenticated broker handoff and consumer acknowledgement are separate work.
-Reuse the ID rather than hashing a fresh ID from every delivery attempt. This
-feature does not infer a Patris order/invoice or synthesize one from recent-sales
-aggregates; these require their own authoritative source mapping.
+## Lifecycle handoff (source and fixtures only)
+
+Ordinary startup still uses capture-only `v2`, and no config setting installs a
+lifecycle transport. The reserved WordPress Events adapter owns authentication,
+signing, recipient capabilities, and scheduling. There is no Patris broker URL,
+new credential, direct provider call, or added server route. In the source
+fixtures, an explicitly bound receiver scope enables a `v3` journal. `v3` stores
+the exact UTF-8 event bytes (as base64) and their SHA-256 in the **same atomic
+write** as the newly seen Code. The `occurred_at` value is the local journal
+commit timestamp, not an asserted native database creation time; the original
+watcher observation is stored separately. Without authoritative Woo mapping,
+`product_id` and `public_url` are null. A retry or Woo mapping must not rewrite
+the frozen event to add either field or change its notification channel list.
+
+The source step accepts only an exact HTTP 202 admission receipt or an exact
+HTTP 200 status receipt for the original ID and byte hash. A timeout, generic
+success, invalid response, or failed receipt write leaves a status probe due;
+before calling the transport the source durably records the attempt. A retry
+after ambiguity is allowed only if the existing authenticated adapter explicitly
+attests 404 for that ID/hash. Generic route-not-found does not count. The source
+limits each event to three admission attempts and six status probes, backs off
+between attempts, and holds conflicts or exhausted events. Each call receives a
+five-second context deadline. `committed` records broker admission only; it is not
+proof of Woo materialization, a Codex wake, or provider delivery.
+
+There is no automatic conversion from a `v1` or `v2` capture journal to `v3`,
+rebaselining, or rebinding to a new receiver scope. Keep existing files for
+explicit reconciliation. To roll back a build with a `v3` journal, keep that
+journal and disable capture so the legacy binary can continue catalog delivery;
+only the reviewed same-scope adapter can resume the `v3` record. The original
+catalog outbox format and pending events are unaffected.
+
+This feature does not infer a Patris order/invoice or synthesize one from
+recent-sales aggregates. Keep WooCommerce and Patris order identities separate;
+Patris order/invoice emission requires its own authoritative source mapping.

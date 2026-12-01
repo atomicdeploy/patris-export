@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 
 const (
 	sourceProductCreationsSchema       = "patris.source-product-creations/v2"
+	sourceProductLifecycleSchema       = "patris.source-product-creations/v3"
 	sourceProductCreationsLegacySchema = "patris.source-product-creations/v1"
 	sourceProductCreationsLimit        = 36 << 20
 )
@@ -24,34 +26,50 @@ const (
 var (
 	errSourceProductCreations          = errors.New("source_product_creations_unavailable")
 	errSourceProductCreationsLegacyIDs = errors.New("source_product_creations_legacy_prefixed_ids: existing capture journal was not modified; keep capture disabled until reconciliation")
+	errSourceProductLifecycleScope     = errors.New("source_product_lifecycle_scope_mismatch: existing capture journal was not modified")
 )
 
 // sourceProductCreations is owned by sourceDeliveryOutbox.mu. Its file is
 // separate so older binaries can still open the existing catalog outbox.
 type sourceProductCreations struct {
-	path     string
-	state    sourceProductCreationsState
-	captured int
+	path      string
+	state     sourceProductCreationsState
+	captured  int
+	lifecycle *sourceLifecycleBinding
 }
 
 type sourceProductCreationsState struct {
-	Schema   string `json:"schema"`
-	SourceID string `json:"source_id"`
-	Dataset  string `json:"dataset"`
+	Schema         string `json:"schema"`
+	SourceID       string `json:"source_id"`
+	Dataset        string `json:"dataset"`
+	LifecycleScope string `json:"lifecycle_scope,omitempty"`
 	// Null values are silently recorded identities. Non-null values represent
 	// immutable first observations awaiting a future broker handoff.
 	Seen map[string]*sourceProductCreation `json:"seen"`
 }
 
 type sourceProductCreation struct {
-	EventID         string    `json:"event_id"`
-	SourceRevision  string    `json:"source_revision"`
-	SnapshotEventID string    `json:"snapshot_event_id"`
-	ObservedAt      time.Time `json:"source_observed_at"`
+	EventID         string                 `json:"event_id"`
+	SourceRevision  string                 `json:"source_revision"`
+	SnapshotEventID string                 `json:"snapshot_event_id"`
+	ObservedAt      time.Time              `json:"source_observed_at"`
+	Delivery        *sourceLifecycleRecord `json:"lifecycle,omitempty"`
 }
 
 func openSourceProductCreations(path string) (*sourceProductCreations, error) {
-	journal := &sourceProductCreations{path: path}
+	return openSourceProductCreationsWithLifecycle(path, nil)
+}
+
+func openSourceProductCreationsWithLifecycle(path string, binding *sourceLifecycleBinding) (*sourceProductCreations, error) {
+	if binding != nil {
+		if !binding.valid() {
+			return nil, errSourceProductLifecycleScope
+		}
+		owned := *binding
+		owned.channels = slices.Clone(binding.channels)
+		binding = &owned
+	}
+	journal := &sourceProductCreations{path: path, lifecycle: binding}
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return journal, nil
@@ -81,6 +99,10 @@ func openSourceProductCreations(path string) (*sourceProductCreations, error) {
 	if !validSourceProductCreations(journal.state) {
 		return nil, errSourceProductCreations
 	}
+	if binding == nil && journal.state.Schema != sourceProductCreationsSchema ||
+		binding != nil && (journal.state.Schema != sourceProductLifecycleSchema || journal.state.LifecycleScope != binding.scope) {
+		return nil, errSourceProductLifecycleScope
+	}
 	for _, event := range journal.state.Seen {
 		if event != nil {
 			journal.captured++
@@ -90,16 +112,21 @@ func openSourceProductCreations(path string) (*sourceProductCreations, error) {
 }
 
 func validSourceProductCreations(state sourceProductCreationsState) bool {
-	if state.Schema != sourceProductCreationsSchema || state.Seen == nil || !validDiscoveryKey(state.SourceID) || !validDiscoveryKey(state.Dataset) {
+	lifecycle := state.Schema == sourceProductLifecycleSchema
+	if (!lifecycle && (state.Schema != sourceProductCreationsSchema || state.LifecycleScope != "")) ||
+		(lifecycle && !validLifecycleText(state.LifecycleScope)) || state.Seen == nil || !validDiscoveryKey(state.SourceID) || !validDiscoveryKey(state.Dataset) {
 		return false
 	}
 	for code, event := range state.Seen {
 		if !validDiscoveryKey(code) {
 			return false
 		}
-		if event != nil && (event.EventID != sourceProductCreationID(state.SourceID, state.Dataset, code) || event.ObservedAt.IsZero() ||
-			!validDiscoveryDigest(event.SourceRevision) || !validDiscoveryDigest(event.SnapshotEventID)) {
-			return false
+		if event != nil {
+			if event.EventID != sourceProductCreationID(state.SourceID, state.Dataset, code) || event.ObservedAt.IsZero() ||
+				!validDiscoveryDigest(event.SourceRevision) || !validDiscoveryDigest(event.SnapshotEventID) ||
+				(lifecycle && !event.Delivery.valid(state, code, event)) || (!lifecycle && event.Delivery != nil) {
+				return false
+			}
 		}
 	}
 	return true
@@ -132,12 +159,20 @@ func sourceProductCreationID(sourceID, dataset, code string) string {
 // The watcher supplies this synchronously before publication. No caller can
 // turn an inbound network replay or a manual dispatch into a new observation.
 func (journal *sourceProductCreations) observe(snapshot *canonical.Envelope, deleted []canonical.Tombstone, observedAt time.Time) error {
+	return journal.observeAt(snapshot, deleted, observedAt, observedAt)
+}
+
+func (journal *sourceProductCreations) observeAt(snapshot *canonical.Envelope, deleted []canonical.Tombstone, observedAt, committedAt time.Time) error {
 	seed := journal.state.Seen == nil
 	candidate := journal.state
 	if seed {
 		candidate = sourceProductCreationsState{
 			Schema: sourceProductCreationsSchema, SourceID: snapshot.Source.ID,
 			Dataset: snapshot.Source.Dataset, Seen: make(map[string]*sourceProductCreation),
+		}
+		if journal.lifecycle != nil {
+			candidate.Schema = sourceProductLifecycleSchema
+			candidate.LifecycleScope = journal.lifecycle.scope
 		}
 	} else if candidate.SourceID != snapshot.Source.ID || candidate.Dataset != snapshot.Source.Dataset {
 		return errSourceProductCreations
@@ -182,8 +217,23 @@ func (journal *sourceProductCreations) observe(snapshot *canonical.Envelope, del
 	if !seed && len(additions) == 0 {
 		return nil
 	}
+	if journal.lifecycle != nil {
+		for code, event := range additions {
+			if event != nil {
+				event.Delivery = newSourceLifecycleRecord(candidate, code, event, committedAt, journal.lifecycle.channels)
+			}
+		}
+	}
 	candidate.Seen = maps.Clone(candidate.Seen)
 	maps.Copy(candidate.Seen, additions)
+	if err := journal.persist(candidate); err != nil {
+		return err
+	}
+	journal.captured += captured
+	return nil
+}
+
+func (journal *sourceProductCreations) persist(candidate sourceProductCreationsState) error {
 	if !validSourceProductCreations(candidate) {
 		return errSourceProductCreations
 	}
@@ -191,6 +241,5 @@ func (journal *sourceProductCreations) observe(snapshot *canonical.Envelope, del
 		return err
 	}
 	journal.state = candidate
-	journal.captured += captured
 	return nil
 }

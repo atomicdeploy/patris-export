@@ -74,9 +74,16 @@ type sourceDeliveryOutbox struct {
 	deliver                 func(appconfig.Config, updateout.Event, time.Time, time.Time) (updateout.DeliveryResult, string, error)
 	probe                   func(context.Context, appconfig.Config, *canonical.Envelope) (sourceDeliveryReceiptProbe, error)
 	productCreations        *sourceProductCreations
+	lifecycleInFlight       bool
 }
 
 func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox, error) {
+	return newSourceDeliveryOutboxWithLifecycle(server, path, nil)
+}
+
+// The ordinary server constructor never supplies a binding. Only the reviewed
+// existing WordPress Events adapter may supply one after it is implemented.
+func newSourceDeliveryOutboxWithLifecycle(server *Server, path string, binding *sourceLifecycleBinding) (*sourceDeliveryOutbox, error) {
 	path = strings.TrimSpace(path)
 	if server == nil || path == "" {
 		return nil, errSourceDeliveryOutbox
@@ -95,9 +102,12 @@ func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox
 		return nil, err
 	}
 	cfg := server.Config()
+	if binding != nil && !cfg.SendUpdates.CaptureProductCreations {
+		return nil, errSourceProductLifecycleScope
+	}
 	if cfg.SendUpdates.CaptureProductCreations {
 		var err error
-		outbox.productCreations, err = openSourceProductCreations(path + ".product-creations.json")
+		outbox.productCreations, err = openSourceProductCreationsWithLifecycle(path+".product-creations.json", binding)
 		if err != nil {
 			return nil, err
 		}
@@ -136,7 +146,7 @@ func (outbox *sourceDeliveryOutbox) enqueueWithObservation(cfg appconfig.Config,
 		// Both observations share the existing source lane, but only the catalog
 		// slot may coalesce. A retry after successful creation persistence is
 		// safe even if writing the catalog outbox subsequently fails.
-		if err := outbox.productCreations.observe(event.SnapshotContract, event.Contract.DeletedCodes, entry.SourceObservedAt); err != nil {
+		if err := outbox.productCreations.observeAt(event.SnapshotContract, event.Contract.DeletedCodes, entry.SourceObservedAt, entry.QueuedAt); err != nil {
 			return err
 		}
 	}
