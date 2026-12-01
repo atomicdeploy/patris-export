@@ -46,9 +46,20 @@ const (
 type sourceLifecycleReply struct {
 	Status int
 	Body   []byte
-	// The verified, authenticated status adapter attests absence of this
-	// request's exact ID and hash. A proxy or disabled-route 404 is not proof.
-	VerifiedAbsent bool
+	// Only the protected adapter, after authenticating the exact route and
+	// its absence semantics for this request, may supply this evidence. It
+	// is not an HTTP body decoder and a generic 404 does not populate it.
+	VerifiedAbsent *sourceLifecycleAbsence
+}
+
+type sourceLifecycleAbsence struct {
+	Scope       string
+	EventID     string
+	EventSHA256 string
+}
+
+func (proof *sourceLifecycleAbsence) matches(scope string, record *sourceProductCreation) bool {
+	return proof != nil && proof.Scope == scope && proof.EventID == record.EventID && proof.EventSHA256 == record.Delivery.EventSHA256
 }
 
 func (binding *sourceLifecycleBinding) valid() bool {
@@ -327,7 +338,7 @@ func (outbox *sourceDeliveryOutbox) processProductLifecycleOnce(ctx context.Cont
 		result.State, result.Notification = "committed", notification
 	} else if exchangeErr == nil && reply.Status == http.StatusConflict {
 		result.State = "held"
-	} else if operation == lifecycleStatus && exchangeErr == nil && reply.Status == http.StatusNotFound && reply.VerifiedAbsent {
+	} else if operation == lifecycleStatus && exchangeErr == nil && reply.Status == http.StatusNotFound && reply.VerifiedAbsent.matches(journal.lifecycle.scope, &record) {
 		result.State = "held"
 		if result.Admissions < lifecycleMaxAdmissions && result.StatusProbes < lifecycleMaxStatusProbes {
 			result.State = "pending"

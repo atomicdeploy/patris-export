@@ -34,8 +34,10 @@ Its snapshot of lifetimes and events is replaced atomically. Keep it private and
 back it up with the existing outbox. Its namespace is bound to the exact source
 ID and dataset; do not use it for another company or reset it to clear a pending
 item. Binaries without this capture feature ignore the companion file and can
-still open the existing catalog outbox. A corrupt journal fails closed when
-capture is enabled. The journal has a size bound and no automatic eviction; observe the bound before
+still open the existing catalog outbox. A corrupt journal, including duplicate
+JSON keys, case-folded aliases for schema fields, or malformed Unicode, fails
+closed when capture is enabled. No rejected journal is rewritten. The journal
+has a size bound and no automatic eviction; observe the bound before
 qualifying a large dataset. If the source itself misses an intermediate product
 before it reaches any complete watcher snapshot, capture cannot reconstruct it.
 
@@ -89,8 +91,9 @@ The source step accepts only an exact HTTP 202 admission receipt or an exact
 HTTP 200 status receipt for the original ID and byte hash. A timeout, generic
 success, invalid response, or failed receipt write leaves a status probe due;
 before calling the transport the source durably records the attempt. A retry
-after ambiguity is allowed only if the existing authenticated adapter explicitly
-attests 404 for that ID/hash. Generic route-not-found does not count. The source
+after ambiguity is allowed only if the existing authenticated adapter supplies
+a status absence proof matching the bound receiver scope, exact ID, and original
+byte hash. Generic 404, disabled routes, and otherwise unmatched proof do not count. The source
 limits each event to three admission attempts and six status probes, backs off
 between attempts, and holds conflicts or exhausted events. Each call receives a
 five-second context deadline. `committed` records broker admission only; it is not
