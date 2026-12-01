@@ -73,6 +73,7 @@ type sourceDeliveryOutbox struct {
 	retryBase               time.Duration
 	deliver                 func(appconfig.Config, updateout.Event, time.Time, time.Time) (updateout.DeliveryResult, string, error)
 	probe                   func(context.Context, appconfig.Config, *canonical.Envelope) (sourceDeliveryReceiptProbe, error)
+	productCreations        *sourceProductCreations
 }
 
 func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox, error) {
@@ -96,6 +97,13 @@ func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox
 	if err := outbox.migrateTransmittedContracts(server.Config()); err != nil {
 		return nil, err
 	}
+	if server.Config().SendUpdates.CaptureProductCreations {
+		var err error
+		outbox.productCreations, err = openSourceProductCreations(path + ".product-creations.json")
+		if err != nil {
+			return nil, err
+		}
+	}
 	return outbox, nil
 }
 
@@ -104,6 +112,10 @@ func canonicalSourceDeliveryEvent(event updateout.Event) bool {
 }
 
 func (outbox *sourceDeliveryOutbox) enqueue(cfg appconfig.Config, event updateout.Event, preparedAt, queuedAt time.Time) error {
+	return outbox.enqueueWithObservation(cfg, event, preparedAt, queuedAt, false)
+}
+
+func (outbox *sourceDeliveryOutbox) enqueueWithObservation(cfg appconfig.Config, event updateout.Event, preparedAt, queuedAt time.Time, filesystemObservation bool) error {
 	key := sourceDeliveryDestinationKey(cfg)
 	if key == "" {
 		return errSourceDeliveryOutbox
@@ -116,6 +128,17 @@ func (outbox *sourceDeliveryOutbox) enqueue(cfg appconfig.Config, event updateou
 
 	outbox.mu.Lock()
 	defer outbox.mu.Unlock()
+	if filesystemObservation && cfg.SendUpdates.CaptureProductCreations {
+		if outbox.productCreations == nil || event.SnapshotContract.Source.ID != cfg.Canonical.SourceID {
+			return errSourceProductCreations
+		}
+		// Both observations share the existing source lane, but only the catalog
+		// slot may coalesce. A retry after successful creation persistence is
+		// safe even if writing the catalog outbox subsequently fails.
+		if err := outbox.productCreations.observe(event.SnapshotContract, event.Contract.DeletedCodes, entry.SourceObservedAt); err != nil {
+			return err
+		}
+	}
 	if event.Type != "initial" && outbox.deliveredDestinationKey != key &&
 		(outbox.state.Active == nil || outbox.state.DestinationKey != key) {
 		// A configuration change can race a previously reserved filesystem
@@ -632,6 +655,12 @@ func (outbox *sourceDeliveryOutbox) status() map[string]interface{} {
 	if latest := outbox.state.Latest; latest != nil {
 		result["coalesced_latest"] = sourceDeliveryStatusEntry(latest)
 	}
+	if journal := outbox.productCreations; journal != nil {
+		result["product_creation_capture"] = map[string]any{
+			"baseline_seeded": journal.state.Seen != nil,
+			"captured_count":  journal.captured,
+		}
+	}
 	return result
 }
 
@@ -751,17 +780,22 @@ func (outbox *sourceDeliveryOutbox) migrateTransmittedContracts(cfg appconfig.Co
 
 func (outbox *sourceDeliveryOutbox) persistLocked() error {
 	outbox.state.Schema = sourceDeliveryOutboxSchema
-	data, err := json.Marshal(outbox.state)
-	if err != nil || len(data) > sourceDeliveryOutboxMaxBytes {
-		return errSourceDeliveryOutbox
+	return persistSourceDeliveryState(outbox.path, ".source-delivery-outbox-*.tmp", outbox.state, sourceDeliveryOutboxMaxBytes, errSourceDeliveryOutbox)
+}
+
+// Persist rollback-compatible source state with an atomic, synced file replace.
+func persistSourceDeliveryState(path, pattern string, state any, maxBytes int, failure error) error {
+	data, err := json.Marshal(state)
+	if err != nil || len(data) > maxBytes {
+		return failure
 	}
-	directory := filepath.Dir(outbox.path)
+	directory := filepath.Dir(path)
 	if err := os.MkdirAll(directory, 0700); err != nil {
-		return errSourceDeliveryOutbox
+		return failure
 	}
-	temporary, err := os.CreateTemp(directory, ".source-delivery-outbox-*.tmp")
+	temporary, err := os.CreateTemp(directory, pattern)
 	if err != nil {
-		return errSourceDeliveryOutbox
+		return failure
 	}
 	temporaryPath := temporary.Name()
 	removeTemporary := true
@@ -772,21 +806,21 @@ func (outbox *sourceDeliveryOutbox) persistLocked() error {
 	}()
 	if err := temporary.Chmod(0600); err != nil {
 		_ = temporary.Close()
-		return errSourceDeliveryOutbox
+		return failure
 	}
 	if n, err := temporary.Write(data); err != nil || n != len(data) {
 		_ = temporary.Close()
-		return errSourceDeliveryOutbox
+		return failure
 	}
 	if err := temporary.Sync(); err != nil {
 		_ = temporary.Close()
-		return errSourceDeliveryOutbox
+		return failure
 	}
 	if err := temporary.Close(); err != nil {
-		return errSourceDeliveryOutbox
+		return failure
 	}
-	if err := replaceSourceDeliveryOutboxFile(temporaryPath, outbox.path); err != nil {
-		return fmt.Errorf("%w: replace", errSourceDeliveryOutbox)
+	if err := replaceSourceDeliveryOutboxFile(temporaryPath, path); err != nil {
+		return fmt.Errorf("%w: replace", failure)
 	}
 	removeTemporary = false
 	return nil

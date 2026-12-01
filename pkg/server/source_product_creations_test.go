@@ -1,0 +1,203 @@
+package server
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/atomicdeploy/patris-export/pkg/canonical"
+	"github.com/atomicdeploy/patris-export/pkg/watcher"
+)
+
+func TestSourceProductCreationsOutliveCatalogCoalescingAndRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "outbox.json")
+	s, _, cfg := sourceDeliveryOutboxTestServer(t, path)
+	cfg.SendUpdates.CaptureProductCreations = true
+	cfg.Server.Watch = true
+	if err := s.config.Replace(cfg); err != nil {
+		t.Fatal(err)
+	}
+	outbox, err := newSourceDeliveryOutbox(s, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.sourceDeliveryOutbox = outbox
+	s.dbPath = filepath.Join(filepath.Dir(path), "kala.db")
+	if err := os.WriteFile(s.dbPath, []byte("fixture source marker"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.excelPricing = newExcelPricingState()
+	source := &canonicalProjectionTestSource{path: s.dbPath}
+	s.dataSource = source
+	s.rememberRuntimeConfig(cfg)
+	activeWatcher := &watcher.FileWatcher{}
+	if !s.installSourceWatcher(activeWatcher) {
+		t.Fatal("could not install fixture watcher marker")
+	}
+	defer s.removeSourceWatcher(activeWatcher)
+	observe := func(reason watcher.EventReason, observedAt time.Time) {
+		t.Helper()
+		if err := s.handleSourceWatchEvent(watcher.Event{Path: s.dbPath, Reason: reason, ObservedAt: observedAt}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := map[string]interface{}{"Code": "100001987", "name": "existing", "ALLANBAR": 1}
+	newItem := map[string]interface{}{"Code": "000002345", "name": "new-private-name", "ALLANBAR": 9}
+	seedAt := time.Now().UTC().Add(-time.Second)
+	source.rows = []map[string]interface{}{old}
+	observe(watcher.EventStartup, seedAt)
+	if journal := outbox.productCreations.state.Seen; len(journal) != 1 || journal["100001987"] != nil {
+		t.Fatalf("initial baseline emitted an event: %#v", journal)
+	}
+	firstAt := seedAt.Add(time.Millisecond)
+	source.rows = []map[string]interface{}{old, newItem}
+	observe(watcher.EventChange, firstAt)
+	first := outbox.productCreations.state.Seen["000002345"]
+	if first == nil || !first.ObservedAt.Equal(firstAt) || first.EventID != sourceProductCreationID("patris-office", "kala.db", "000002345") {
+		t.Fatalf("creation was not captured exactly: %#v", first)
+	}
+
+	// An unrelated product-field update and then a removal replace the latest
+	// slot. Neither can replace or retract the original creation effect.
+	oldUpdated := map[string]interface{}{"Code": "100001987", "name": "existing updated", "ALLANBAR": 2}
+	source.rows = []map[string]interface{}{oldUpdated}
+	observe(watcher.EventChange, firstAt.Add(time.Millisecond))
+	if latest := outbox.state.Latest; latest == nil || len(latest.Event.SnapshotContract.Products) != 1 || latest.Event.SnapshotContract.Products[0].ProductCode != "100001987" {
+		t.Fatal("the fixture did not replace the intermediate snapshot")
+	}
+	disk, err := os.ReadFile(outbox.productCreations.path)
+	if err != nil || strings.Contains(string(disk), "new-private-name") || strings.Contains(string(disk), "warehouse_stock") {
+		t.Fatalf("journal read error or unexpected business payload: %v", err)
+	}
+	if diskOutbox, err := os.ReadFile(path); err != nil || strings.Contains(string(diskOutbox), "product_creations") {
+		t.Fatalf("legacy outbox format changed or not readable: %v", err)
+	}
+	reopened, err := newSourceDeliveryOutbox(s, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.sourceDeliveryOutbox = reopened
+	source.rows = []map[string]interface{}{old, newItem}
+	observe(watcher.EventStartup, firstAt.Add(2*time.Millisecond))
+	if seen := reopened.productCreations.state.Seen; len(seen) != 2 || seen["000002345"] == nil || *seen["000002345"] != *first || seen["100001987"] != nil {
+		t.Fatalf("restart/reappearance changed immutable receipts: %#v", seen)
+	}
+	// Synthetic/manual outbox replays do not go through filesystem capture.
+	if err := s.dispatchUpdateEvent(sourceDeliveryOutboxTestEvent(t, []canonical.Product{{ProductCode: "external-replay"}}), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if len(reopened.productCreations.state.Seen) != 2 {
+		t.Fatal("non-watcher snapshot entered product capture")
+	}
+}
+
+func TestSourceProductCreationsPersistenceFailureAndScope(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "outbox.json")
+	s, _, cfg := sourceDeliveryOutboxTestServer(t, path)
+	cfg.SendUpdates.CaptureProductCreations = true
+	if err := s.config.Replace(cfg); err != nil {
+		t.Fatal(err)
+	}
+	outbox, err := newSourceDeliveryOutbox(s, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := sourceDeliveryOutboxTestEvent(t, []canonical.Product{{ProductCode: "123456", Name: "fixture existing"}})
+	next := sourceDeliveryOutboxTestEvent(t, []canonical.Product{{ProductCode: "123456", Name: "fixture existing"}, {ProductCode: "000123456"}})
+	now := time.Now()
+	if err := outbox.enqueueWithObservation(cfg, seed, now, now, true); err != nil {
+		t.Fatal(err)
+	}
+	journal := outbox.productCreations
+	journalPath := journal.path
+	journal.path = filepath.Join(path, "not-a-directory")
+	if err := outbox.enqueueWithObservation(cfg, next, now, now, true); !errors.Is(err, errSourceProductCreations) {
+		t.Fatalf("persist failure=%v", err)
+	}
+	if len(journal.state.Seen) != 1 || outbox.state.Latest != nil {
+		t.Fatal("failed journal write advanced the baseline or catalog queue")
+	}
+	journal.path = journalPath
+	outbox.path = filepath.Join(path, "not-a-directory")
+	if err := outbox.enqueueWithObservation(cfg, next, now, now, true); !errors.Is(err, errSourceDeliveryOutbox) {
+		t.Fatalf("catalog persistence failure=%v", err)
+	}
+	committed, err := openSourceProductCreations(journalPath)
+	if err != nil || committed.state.Seen["000123456"] == nil {
+		t.Fatalf("catalog failure lost durable creation: %v", err)
+	}
+	outbox.path = path
+	if err := outbox.enqueueWithObservation(cfg, next, now, now, true); err != nil {
+		t.Fatal(err)
+	}
+	if journal.captured != 1 || journal.state.Seen["000123456"] == nil || journal.state.Seen["123456"] != nil {
+		t.Fatal("retry lost the exact identity or stripped leading zeroes")
+	}
+	changedSource := *next.SnapshotContract
+	changedSource.Source.Dataset = "another.db"
+	if err := journal.observe(&changedSource, nil, now); !errors.Is(err, errSourceProductCreations) {
+		t.Fatalf("different dataset silently rebound the journal: %v", err)
+	}
+	if err := os.WriteFile(journalPath, []byte(`{"schema":"bad"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openSourceProductCreations(journalPath); !errors.Is(err, errSourceProductCreations) {
+		t.Fatalf("corrupt journal reopened as a new baseline: %v", err)
+	}
+}
+
+func TestSourceProductCreationsProtectNonProducts(t *testing.T) {
+	journal, err := openSourceProductCreations(filepath.Join(t.TempDir(), "journal.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	snapshot := sourceDeliveryOutboxTestEvent(t, []canonical.Product{{ProductCode: "existing"}}).SnapshotContract
+	if err := journal.observe(snapshot, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Categories = []canonical.Category{{CategoryCode: "cat"}}
+	snapshot.QuarantinedCodes = []string{"quarantine"}
+	snapshot.ExcludedCodes = []string{"exclude"}
+	deleted := []canonical.Tombstone{{ProductCode: "removed", Deleted: true}}
+	if err := journal.observe(snapshot, deleted, now); err != nil {
+		t.Fatal(err)
+	}
+	snapshot = sourceDeliveryOutboxTestEvent(t, []canonical.Product{{ProductCode: "cat"}, {ProductCode: "quarantine"}, {ProductCode: "exclude"}, {ProductCode: "removed"}}).SnapshotContract
+	if err := journal.observe(snapshot, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []string{"cat", "quarantine", "exclude", "removed"} {
+		if creation, ok := journal.state.Seen[code]; !ok || creation != nil {
+			t.Fatalf("protected code %q classified as a new product: %#v", code, creation)
+		}
+	}
+}
+
+func TestSourceProductCreationsRequireExplicitWatchedSource(t *testing.T) {
+	s, defaultOutbox, cfg := sourceDeliveryOutboxTestServer(t, filepath.Join(t.TempDir(), "outbox.json"))
+	if defaultOutbox.productCreations != nil {
+		t.Fatal("creation capture was enabled by default")
+	}
+	enabled := cfg
+	enabled.SendUpdates.CaptureProductCreations = true
+	if err := ValidateEventDeliveryWatch(true, enabled); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateEventDeliveryWatch(false, enabled); err == nil {
+		t.Fatal("capture admitted without the watcher")
+	}
+	if err := validateRuntimeConfigTransition(cfg, enabled, true); err == nil {
+		t.Fatal("capture was enabled without a restart")
+	}
+	if got := preserveBrowserProtectedConfig(enabled, s.Config()); got.SendUpdates.CaptureProductCreations {
+		t.Fatal("browser cfg write enabled capture")
+	}
+	enabled.Canonical.SourceID = ""
+	if err := ValidateEventDeliveryWatch(true, enabled); err == nil {
+		t.Fatal("capture admitted without a configured source namespace")
+	}
+}

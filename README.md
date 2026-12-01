@@ -507,6 +507,10 @@ Start the REST API and WebSocket server.
 - `-w, --watch` - Watch a local file and broadcast event-driven updates (default: true). Authenticated canonical `send_updates` requires this to remain enabled so startup catch-up and later source delivery cannot be silently skipped.
 - `-d, --debounce` - Debounce duration for local file events (default: 0s)
 
+See [Product creation capture](docs/PRODUCT-CREATION-CAPTURE.md) for the opt-in
+producer journal and the difference between source observations and downstream
+delivery receipts.
+
 **URL example:**
 ```bash
 patris-export serve C:\Patris\data4\kala.db --host 127.0.0.1 --port 8080
