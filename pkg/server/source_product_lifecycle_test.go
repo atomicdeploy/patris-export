@@ -403,3 +403,44 @@ func TestSourceProductLifecycleRejectsDuplicateJournalKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestSourceProductLifecycleJournalPreservesUnicodeScalarKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  string
+		want string
+	}{
+		{name: "lone high", key: `\ud800`},
+		{name: "lone low", key: `\udfff`},
+		{name: "high followed by high", key: `\ud800\udbff`},
+		{name: "high followed by ordinary code unit", key: `\ud800\u0041`},
+		{name: "valid surrogate pair", key: `\ud83d\ude00`, want: "😀"},
+		{name: "literal replacement scalar", key: "�", want: "�"},
+		{name: "escaped replacement scalar", key: `\ufffd`, want: "�"},
+		{name: "escaped backslash is literal", key: `\\ud800`, want: `\ud800`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "capture.json")
+			body := `{"schema":"patris.source-product-creations/v2","source_id":"fixture-office","dataset":"kala.db","seen":{"` + tc.key + `":null}}`
+			if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			journal, err := openSourceProductCreations(path)
+			if tc.want == "" {
+				if !errors.Is(err, errSourceProductCreations) {
+					t.Fatalf("malformed code was not rejected: %v", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("valid code was rejected: %v", err)
+				}
+				if _, ok := journal.state.Seen[tc.want]; !ok || len(journal.state.Seen) != 1 {
+					t.Fatalf("exact decoded code was not preserved: %#v", journal.state.Seen)
+				}
+			}
+			if after, err := os.ReadFile(path); err != nil || string(after) != body {
+				t.Fatalf("opening a companion journal modified the source file: %v", err)
+			}
+		})
+	}
+}

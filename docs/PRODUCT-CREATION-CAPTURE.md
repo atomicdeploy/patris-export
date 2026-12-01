@@ -35,9 +35,9 @@ back it up with the existing outbox. Its namespace is bound to the exact source
 ID and dataset; do not use it for another company or reset it to clear a pending
 item. Binaries without this capture feature ignore the companion file and can
 still open the existing catalog outbox. A corrupt journal, including duplicate
-JSON keys or case-folded aliases for schema fields, fails closed when capture
-is enabled. No rejected journal is rewritten. The journal has a size bound
-and no automatic eviction; observe the bound before
+JSON keys, case-folded aliases for schema fields, or malformed Unicode, fails
+closed when capture is enabled. No rejected journal is rewritten. The journal
+has a size bound and no automatic eviction; observe the bound before
 qualifying a large dataset. If the source itself misses an intermediate product
 before it reaches any complete watcher snapshot, capture cannot reconstruct it.
 

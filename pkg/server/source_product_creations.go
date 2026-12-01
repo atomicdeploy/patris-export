@@ -116,7 +116,7 @@ func openSourceProductCreationsWithLifecycle(path string, binding *sourceLifecyc
 // spellings of the same escaped key). A later null or state must not silently
 // replace an already-seen identity or an unconfirmed delivery on restart.
 func uniqueSourceCreationJournalKeys(data []byte) bool {
-	if !utf8.Valid(data) {
+	if !wellFormedSourceCreationJournalStrings(data) {
 		return false
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -125,6 +125,61 @@ func uniqueSourceCreationJournalKeys(data []byte) bool {
 		return false
 	}
 	return uniqueSourceCreationJournalObject(dec, 1) && dec.Decode(new(any)) == io.EOF
+}
+
+// Go's JSON decoder also turns unpaired escaped UTF-16 surrogates into U+FFFD.
+// Reject that lossy input before token decoding, but preserve an intentional
+// U+FFFD, a valid surrogate pair, or an escaped backslash followed by "u".
+// The JSON decoder still checks syntax and the schema after this scan.
+func wellFormedSourceCreationJournalStrings(data []byte) bool {
+	if !utf8.Valid(data) {
+		return false
+	}
+	quoted := false
+	for i := 0; i < len(data); i++ {
+		if data[i] == '"' {
+			quoted = !quoted
+			continue
+		}
+		if !quoted || data[i] != '\\' {
+			continue
+		}
+		i++
+		if i >= len(data) {
+			return false
+		}
+		if data[i] != 'u' {
+			continue
+		}
+		unit, ok := sourceCreationJournalCodeUnit(data[i+1:])
+		if !ok || (unit >= 0xdc00 && unit <= 0xdfff) {
+			return false
+		}
+		i += 4
+		if unit < 0xd800 || unit > 0xdbff {
+			continue
+		}
+		if i+6 >= len(data) || data[i+1] != '\\' || data[i+2] != 'u' {
+			return false
+		}
+		low, ok := sourceCreationJournalCodeUnit(data[i+3:])
+		if !ok || low < 0xdc00 || low > 0xdfff {
+			return false
+		}
+		i += 6
+	}
+	return !quoted
+}
+
+func sourceCreationJournalCodeUnit(data []byte) (uint16, bool) {
+	if len(data) < 4 {
+		return 0, false
+	}
+	var decoded [2]byte
+	if _, err := hex.Decode(decoded[:], data[:4]); err != nil {
+		return 0, false
+	}
+	return uint16(decoded[0])<<8 | uint16(decoded[1]), true
 }
 
 func uniqueSourceCreationJournalObject(dec *json.Decoder, depth int) bool {
