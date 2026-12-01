@@ -31,22 +31,36 @@ The journal is the source outbox path with `.product-creations.json` appended.
 Its snapshot of lifetimes and events is replaced atomically. Keep it private and
 back it up with the existing outbox. Its namespace is bound to the exact source
 ID and dataset; do not use it for another company or reset it to clear a pending
-item. Older binaries ignore this companion file and can still open the existing
-catalog outbox. A corrupt journal fails closed when capture is enabled. The
-journal has a size bound and no automatic eviction; observe the bound before
+item. Binaries without this capture feature ignore the companion file and can
+still open the existing catalog outbox. A corrupt journal fails closed when
+capture is enabled. The journal has a size bound and no automatic eviction; observe the bound before
 qualifying a large dataset. If the source itself misses an intermediate product
 before it reaches any complete watcher snapshot, capture cannot reconstruct it.
+
+The release candidate uses `patris.source-product-creations/v2` for this
+companion file. If an earlier draft wrote a `v1` journal with prefixed IDs,
+capture startup fails with `source_product_creations_legacy_prefixed_ids`.
+It does not rewrite, strip prefixes, reset the baseline, or modify the catalog
+outbox. Preserve the file and keep this opt-in feature disabled until that
+journal is reconciled; with capture disabled, ordinary catalog delivery can
+continue without opening it.
 
 ## Identity and acceptance
 
 The journal stores `event_id`, `source_revision`, `snapshot_event_id`, and
 `source_observed_at` against the exact Product Code in the source/dataset scope.
 It does not copy names, prices, stock, categories as product events, or order
-data. The ID is `sha256:` followed by the hex SHA-256 of Go's `encoding/json`
-encoding of `['product.created', source_id, dataset, product_code]` as a JSON
-string array. Revision and timestamp are evidence and do not change the ID;
-Product Code is never converted to a number. The snapshot ID is evidence at
-capture, not a promise that that exact coalescible snapshot reached the receiver.
+data. The `product.created` ID is exactly 64 lowercase SHA-256 hex characters,
+without a prefix. Hash the UTF-8 bytes from Go's `encoding/json` encoding of
+`["product.created", source_id, dataset, product_code]` as a JSON string array.
+This changes only the draft creation ID representation; `source_revision` and
+`snapshot_event_id` retain their existing formats. See the [shared identity
+vectors](../testdata/product-creation-identity-vectors.json) for exact tuple bytes,
+including leading zeros and Unicode/escape handling. Consumers should preserve
+the producer ID verbatim, not recompute or normalize it. Revision and timestamp
+are evidence and do not change the ID; Product Code is never converted to a
+number. The snapshot ID is evidence at capture, not a promise that that exact
+coalescible snapshot reached the receiver.
 
 The existing status response adds only `baseline_seeded` and `captured_count`
 under `source_delivery_outbox.product_creation_capture` when enabled. Captured

@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,6 +13,72 @@ import (
 	"github.com/atomicdeploy/patris-export/pkg/canonical"
 	"github.com/atomicdeploy/patris-export/pkg/watcher"
 )
+
+func TestSourceProductCreationsIdentityVectors(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "product-creation-identity-vectors.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors []struct {
+		SourceID    string `json:"source_id"`
+		Dataset     string `json:"dataset"`
+		ProductCode string `json:"product_code"`
+		TupleJSON   string `json:"tuple_json"`
+		EventID     string `json:"event_id"`
+	}
+	if err := json.Unmarshal(data, &vectors); err != nil || len(vectors) != 2 {
+		t.Fatalf("expected the two shared identity vectors, read %d: %v", len(vectors), err)
+	}
+	for _, vector := range vectors {
+		encoded, err := json.Marshal([4]string{"product.created", vector.SourceID, vector.Dataset, vector.ProductCode})
+		if err != nil || string(encoded) != vector.TupleJSON {
+			t.Fatalf("identity tuple bytes = %s, want %s: %v", encoded, vector.TupleJSON, err)
+		}
+		if got := sourceProductCreationID(vector.SourceID, vector.Dataset, vector.ProductCode); got != vector.EventID || len(got) != 64 {
+			t.Fatalf("product creation ID = %q, want bare %q", got, vector.EventID)
+		}
+	}
+}
+
+func TestSourceProductCreationsLegacyPrefixedIDsAreHeld(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "outbox.json")
+	s, outbox, cfg := sourceDeliveryOutboxTestServer(t, path)
+	enqueueSourceDeliveryOutboxTestEvent(t, outbox, cfg, sourceDeliveryOutboxTestEvent(t, []canonical.Product{{ProductCode: "A"}}))
+	catalogBefore, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyPath := path + ".product-creations.json"
+	digest := "sha256:" + strings.Repeat("a", 64)
+	legacy, err := json.Marshal(sourceProductCreationsState{
+		Schema: "patris.source-product-creations/v1", SourceID: "fixture-office", Dataset: "kala.db",
+		Seen: map[string]*sourceProductCreation{"baseline": nil, "000002345": {
+			EventID:        "sha256:88ed991a1620c5ef9febfe7799f43952b60db4454eec07627c5cb4ba1cb88aec",
+			SourceRevision: digest, SnapshotEventID: digest, ObservedAt: time.Now().UTC(),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, legacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if off, err := newSourceDeliveryOutbox(s, path); err != nil || off.state.Active == nil || off.productCreations != nil {
+		t.Fatalf("disabled capture did not leave the catalog outbox available: %v", err)
+	}
+	cfg.SendUpdates.CaptureProductCreations = true
+	if err := s.config.Replace(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newSourceDeliveryOutbox(s, path); !errors.Is(err, errSourceProductCreationsLegacyIDs) {
+		t.Fatalf("expected an explicit incompatible-draft journal error, got %v", err)
+	}
+	for file, want := range map[string][]byte{path: catalogBefore, legacyPath: legacy} {
+		if got, err := os.ReadFile(file); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("startup changed %s: %v", filepath.Base(file), err)
+		}
+	}
+}
 
 func TestSourceProductCreationsOutliveCatalogCoalescingAndRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "outbox.json")

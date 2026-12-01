@@ -94,15 +94,16 @@ func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox
 	if err := outbox.load(); err != nil {
 		return nil, err
 	}
-	if err := outbox.migrateTransmittedContracts(server.Config()); err != nil {
-		return nil, err
-	}
-	if server.Config().SendUpdates.CaptureProductCreations {
+	cfg := server.Config()
+	if cfg.SendUpdates.CaptureProductCreations {
 		var err error
 		outbox.productCreations, err = openSourceProductCreations(path + ".product-creations.json")
 		if err != nil {
 			return nil, err
 		}
+	}
+	if err := outbox.migrateTransmittedContracts(cfg); err != nil {
+		return nil, err
 	}
 	return outbox, nil
 }

@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -17,11 +16,15 @@ import (
 )
 
 const (
-	sourceProductCreationsSchema = "patris.source-product-creations/v1"
-	sourceProductCreationsLimit  = 36 << 20
+	sourceProductCreationsSchema       = "patris.source-product-creations/v2"
+	sourceProductCreationsLegacySchema = "patris.source-product-creations/v1"
+	sourceProductCreationsLimit        = 36 << 20
 )
 
-var errSourceProductCreations = errors.New("source_product_creations_unavailable")
+var (
+	errSourceProductCreations          = errors.New("source_product_creations_unavailable")
+	errSourceProductCreationsLegacyIDs = errors.New("source_product_creations_legacy_prefixed_ids: existing capture journal was not modified; keep capture disabled until reconciliation")
+)
 
 // sourceProductCreations is owned by sourceDeliveryOutbox.mu. Its file is
 // separate so older binaries can still open the existing catalog outbox.
@@ -67,7 +70,15 @@ func openSourceProductCreations(path string) (*sourceProductCreations, error) {
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&journal.state) != nil || decoder.Decode(new(any)) != io.EOF || !validSourceProductCreations(journal.state) {
+	if decoder.Decode(&journal.state) != nil || decoder.Decode(new(any)) != io.EOF {
+		return nil, errSourceProductCreations
+	}
+	// An earlier opt-in draft stored prefixed IDs. Changing one in place
+	// changes its identity to a consumer and can cause a second delivery.
+	if journal.state.Schema == sourceProductCreationsLegacySchema {
+		return nil, errSourceProductCreationsLegacyIDs
+	}
+	if !validSourceProductCreations(journal.state) {
 		return nil, errSourceProductCreations
 	}
 	for _, event := range journal.state.Seen {
@@ -112,7 +123,8 @@ func validDiscoveryDigest(value string) bool {
 // or numeric conversion of Product Code (which could strip leading zeroes).
 func sourceProductCreationID(sourceID, dataset, code string) string {
 	data, _ := json.Marshal([4]string{"product.created", sourceID, dataset, code})
-	return fmt.Sprintf("sha256:%x", sha256.Sum256(data))
+	digest := sha256.Sum256(data)
+	return hex.EncodeToString(digest[:])
 }
 
 // observe uses the full, verified snapshot from the catalog outbox. Local
