@@ -102,6 +102,63 @@ public static class EnvironmentProbe
         throw "The child process did not receive the current user-scoped value."
     }
 
+    $previousBootState = Join-Path $testRoot "previous-boot-process.json"
+    $currentBoot = (Get-CimInstance Win32_OperatingSystem -Property LastBootUpTime).LastBootUpTime
+    $beforeBoot = $currentBoot.ToUniversalTime().AddMinutes(-2).ToString("O")
+    $archivedHashes = @()
+    foreach ($status in @("running", "launching")) {
+        $staleRecord = [ordered]@{
+            schema = "patris.scheduled-task-process"
+            schema_version = 2
+            status = $status
+            launcher_pid = $PID
+            launcher_start_time_utc = $beforeBoot
+            executable = $probeExecutable
+        }
+        if ($status -eq "running") {
+            # The old child PID is now the unrelated process running this test.
+            $staleRecord.pid = $PID
+            $staleRecord.start_time_utc = $beforeBoot
+        }
+        $staleRecord | ConvertTo-Json -Compress | Set-Content -LiteralPath $previousBootState -Encoding utf8
+        $archivedHashes += (Get-FileHash -LiteralPath $previousBootState -Algorithm SHA256).Hash
+        & $launcher `
+            -Executable $probeExecutable `
+            -DbPath "ignored.db" `
+            -EnvironmentVariableNames "$variableName,$captureVariableName" `
+            -ExtraArgsBase64 $extraArgsBase64 `
+            -ProcessStatePath $previousBootState
+        if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $previousBootState)) {
+            throw "The previous-boot $status record prevented the verified child from starting."
+        }
+    }
+    $actualArchives = @(Get-ChildItem -LiteralPath $testRoot -Filter "previous-boot-process.json.previous-boot-*" -File)
+    if ($actualArchives.Count -ne 2 -or
+        @(Compare-Object ($archivedHashes | Sort-Object) (@($actualArchives | Get-FileHash | ForEach-Object Hash) | Sort-Object)).Count) {
+        throw "Archived previous-boot process state did not preserve the exact input records."
+    }
+
+    $sameBoot = [ordered]@{
+        schema = "patris.scheduled-task-process"
+        schema_version = 2
+        status = "launching"
+        launcher_pid = $PID
+        launcher_start_time_utc = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString("O")
+        executable = $probeExecutable
+    }
+    $sameBoot | ConvertTo-Json -Compress | Set-Content -LiteralPath $previousBootState -Encoding utf8
+    $beforeRefusal = (Get-FileHash -LiteralPath $previousBootState -Algorithm SHA256).Hash
+    $refusal = $null
+    try {
+        & $launcher -Executable $probeExecutable -DbPath "ignored.db" -ProcessStatePath $previousBootState
+    } catch {
+        $refusal = $_.Exception.InnerException
+    }
+    if ($refusal.Message -ne "launch reservation requires recovery" -or
+        (Get-FileHash -LiteralPath $previousBootState -Algorithm SHA256).Hash -ne $beforeRefusal) {
+        throw "The launcher did not retain the same-boot reservation and its original refusal reason."
+    }
+
     $missingName = "PATRIS_EXPORT_SCHEDULED_TASK_TEST_MISSING_" + [guid]::NewGuid().ToString("N")
     $message = ""
     try {
@@ -183,6 +240,27 @@ public static class Sleeper
     $targetProcess = Start-Process -FilePath $targetExecutable -PassThru -WindowStyle Hidden
     $controlProcess = Start-Process -FilePath $targetExecutable -PassThru -WindowStyle Hidden
     try {
+        $conflictingStatePath = Join-Path $testRoot "previous-boot-with-active-deployment.json"
+        [ordered]@{
+            schema = "patris.scheduled-task-process"
+            schema_version = 1
+            pid = $PID
+            start_time_utc = $beforeBoot
+            executable = $targetExecutable
+        } | ConvertTo-Json -Compress | Set-Content -LiteralPath $conflictingStatePath -Encoding utf8
+        $conflictHash = (Get-FileHash -LiteralPath $conflictingStatePath -Algorithm SHA256).Hash
+        $conflict = $null
+        try {
+            & $launcher -Executable $targetExecutable -DbPath "ignored.db" -ProcessStatePath $conflictingStatePath
+        } catch {
+            $conflict = $_.Exception.InnerException
+        }
+        if ($conflict.Message -ne "A current deployment process is running or could not be identified." -or
+            (Get-FileHash -LiteralPath $conflictingStatePath -Algorithm SHA256).Hash -ne $conflictHash -or
+            $targetProcess.HasExited -or $controlProcess.HasExited) {
+            throw "A previous-boot record was changed while the deployment had live processes."
+        }
+
         $targetStatePath = Get-TestProcessStatePath -ExecutablePath $targetExecutable
         New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($targetStatePath)) -Force |
             Out-Null
