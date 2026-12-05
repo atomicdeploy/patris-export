@@ -92,6 +92,46 @@ function ConvertTo-PatrisUtcInstant {
     ).ToUniversalTime()
 }
 
+function Move-PatrisPreviousBootState {
+    param(
+        [Parameter(Mandatory = $true)][string]$StatePath,
+        [Parameter(Mandatory = $true)][string]$ExecutablePath,
+        [Parameter(Mandatory = $true)][DateTimeOffset]$RecordedStart
+    )
+
+    try {
+        $lastBoot = (Get-CimInstance Win32_OperatingSystem -Property LastBootUpTime -ErrorAction Stop).LastBootUpTime
+        if (-not $lastBoot) {
+            return $false
+        }
+        $boot = ConvertTo-PatrisUtcInstant -Value $lastBoot
+    } catch {
+        # Without boot evidence, retain the original process-state recovery rules.
+        return $false
+    }
+    if ($RecordedStart -ge $boot) {
+        return $false
+    }
+
+    # A previous-boot PID may already belong to a different process. Check the
+    # deployed image independently before allowing a new instance to start.
+    $imageName = [IO.Path]::GetFileNameWithoutExtension($ExecutablePath)
+    foreach ($candidate in @(Get-Process -Name $imageName -ErrorAction SilentlyContinue)) {
+        if (-not $candidate.Path -or
+            [IO.Path]::GetFullPath([string]$candidate.Path).Equals(
+                $ExecutablePath, [StringComparison]::OrdinalIgnoreCase
+            )) {
+            throw "A current deployment process is running or could not be identified."
+        }
+    }
+
+    # The caller holds the state lock. Rename on the same volume so the previous
+    # record survives intact and an archive collision cannot overwrite it.
+    $archive = "$StatePath.previous-boot-$($boot.UtcTicks)-$([Guid]::NewGuid().ToString('N'))"
+    [IO.File]::Move($StatePath, $archive)
+    return $true
+}
+
 if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
     throw "Patris Export executable not found: $Executable"
 }
@@ -181,35 +221,46 @@ try {
                 )) {
                 throw "invalid state"
             }
-            if ([int]$existingState.schema_version -eq 2 -and
-                [string]$existingState.status -eq "launching") {
-                throw "launch reservation requires recovery"
+            $launching = [int]$existingState.schema_version -eq 2 -and [string]$existingState.status -eq "launching"
+            if ($launching) {
+                if ([int]$existingState.launcher_pid -lt 1 -or -not $existingState.launcher_start_time_utc) {
+                    throw "invalid launch reservation"
+                }
+                $existingStart = ConvertTo-PatrisUtcInstant -Value $existingState.launcher_start_time_utc
+            } else {
+                if ([int]$existingState.pid -lt 1 -or -not $existingState.start_time_utc) {
+                    throw "invalid running state"
+                }
+                $existingStart = ConvertTo-PatrisUtcInstant -Value $existingState.start_time_utc
             }
-            if (-not [int]$existingState.pid -or -not [string]$existingState.start_time_utc) {
-                throw "invalid running state"
-            }
-            $existingProcess = Get-Process -Id ([int]$existingState.pid) -ErrorAction SilentlyContinue
-            if ($existingProcess) {
-                $existingStart = ConvertTo-PatrisUtcInstant -Value (
-                    $existingState.start_time_utc
-                )
-                try {
-                    if ($existingProcess.StartTime.ToUniversalTime().Ticks -eq $existingStart.UtcTicks -and
-                        [IO.Path]::GetFullPath([string]$existingProcess.Path).Equals(
-                            [IO.Path]::GetFullPath($Executable),
-                            [StringComparison]::OrdinalIgnoreCase
-                        )) {
-                        throw "tracked child is already running"
-                    }
-                } catch {
-                    if (Get-Process -Id ([int]$existingState.pid) -ErrorAction SilentlyContinue) {
-                        throw
+            if (-not (Move-PatrisPreviousBootState -StatePath $ProcessStatePath `
+                    -ExecutablePath ([IO.Path]::GetFullPath($Executable)) -RecordedStart $existingStart)) {
+                if ($launching) {
+                    throw "launch reservation requires recovery"
+                }
+                $existingProcess = Get-Process -Id ([int]$existingState.pid) -ErrorAction SilentlyContinue
+                if ($existingProcess) {
+                    try {
+                        if ($existingProcess.StartTime.ToUniversalTime().Ticks -eq $existingStart.UtcTicks -and
+                            [IO.Path]::GetFullPath([string]$existingProcess.Path).Equals(
+                                [IO.Path]::GetFullPath($Executable),
+                                [StringComparison]::OrdinalIgnoreCase
+                            )) {
+                            throw "tracked child is already running"
+                        }
+                    } catch {
+                        if (Get-Process -Id ([int]$existingState.pid) -ErrorAction SilentlyContinue) {
+                            throw
+                        }
                     }
                 }
+                Remove-Item -LiteralPath $ProcessStatePath -Force -ErrorAction Stop
             }
-            Remove-Item -LiteralPath $ProcessStatePath -Force -ErrorAction Stop
         } catch {
-            throw "Existing scheduled-task process state requires the installer helper's stop or restart action: $ProcessStatePath"
+            throw [InvalidOperationException]::new(
+                "Existing scheduled-task process state requires the installer helper's stop or restart action: $ProcessStatePath",
+                $_.Exception
+            )
         }
     }
 } catch {
