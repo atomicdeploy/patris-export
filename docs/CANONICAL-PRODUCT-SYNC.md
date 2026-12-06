@@ -492,3 +492,31 @@ The generic mapping pipeline remains available for datasets without a selected
 profile. The canonical contract intentionally has fixed field names. To inspect
 pxlib rows use `--raw`; to use generic mapping for `kala.db`, explicitly set
 `PATRIS_EXPORT_CANONICAL=0`.
+
+## Operator onboarding and delivery states
+
+A **Snapshot** is a point-in-time product projection for one source and dataset, not a backup of the Paradox database or a diff of the storefront. It carries the rows eligible for sync, a separate list of quarantined codes, a generation time, and an event identity. Use an initial Snapshot to establish the baseline, and a complete Snapshot to reconcile missing/out-of-order updates. A **Delta** represents only changes: do not skip a Delta chain without a compatible newer Snapshot. Stock is the selected-warehouse sum; a visible warehouse edit is not itself proof this sum changed.
+
+```mermaid
+flowchart LR
+  A["Paradox product/warehouse data"] --> B["Watcher → stable read → canonical projection"]
+  B --> C["Snapshot or Delta"]
+  C --> D["Persistent outbox: active + latest"]
+  D --> E["WordPress receiver"]
+  E --> F["WooCommerce apply / deferred / quarantine"]
+  E -->|"Exact receipt"| D
+  F --> G["Storefront readback"]
+```
+
+| State | Meaning | Operator next step |
+|---|---|---|
+| `latest / pending` | New candidate, not necessarily sent. | Check its attempt count and whether `active` occupies the delivery slot. |
+| `active / outcome_unknown` | An earlier write may have reached the receiver. | Match the exact transmitted ID, source identity and timestamp. Use a receipt, not a replay. |
+| `receipt_history_inconclusive` | Receiver has insufficient bounded history to prove delivery or supersession. This is not a negative acknowledgement. | Inspect the receiver high-water and newest accepted Snapshot. Record any quarantine, deferred work or missing proof. Escalate rather than clearing the outbox. |
+| `applied` or `superseded` | Exact outcome, or proof a newer accepted complete Snapshot made the old event obsolete. | Verify the relevant SKU in WooCommerce and the storefront. Superseded is not proof the old event ever applied. |
+
+Read the local canonical projection at `GET /api/product-sync` on the configured listener. Compare `products[].product_code`, `total_stock`, `warehouse_stock`, `quarantined_codes`, and `warnings`. Inspect the persisted JSON beside the active config: `<config>.source-delivery-outbox.json`. Inspect both slots and use `transmitted_contract` for the event actually sent; it can differ from the original in-memory event. Do not copy config secrets, full inventories, or delivery payloads into a public issue.
+
+**Quarantine is per product code.** If the source cannot choose one trustworthy record (for example it sees conflicting rows for the same Code), the projection flags the Code instead of publishing a guessed value or deletion. The receiver can preserve its last good row. Compare the source warning to the receiver record and resolve the source ambiguity; do not zero the stock.
+
+**Target behavior, not a claim about the deployed sender:** coalesce unsent state to the newest valid complete Snapshot; keep unknown old writes in a durable, receipt-only journal rather than blocking fresh delivery indefinitely. A safe implementation requires receiver-side fencing against older writes, atomic state transition, preservation of quarantined rows, bounded retries, and per-SKU apply/readback. If only Deltas are available, preserve the chain or generate a complete Snapshot first.
