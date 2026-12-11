@@ -85,12 +85,16 @@ func (j *sourceProductCreations) creationLinkWitness(scope, sourceID, dataset, c
 		selector.CatalogInputBodySHA256 != record.CatalogAnchor {
 		return sourceCreationLinkWitness{}, false
 	}
+	return creationLinkWitnessForRecord(selector, code, record), true
+}
+
+func creationLinkWitnessForRecord(selector creationLinkCatalogSelector, code string, record *sourceProductCreation) sourceCreationLinkWitness {
 	return sourceCreationLinkWitness{
-		SourceID: sourceID, Dataset: dataset, EventID: record.EventID, EventSHA256: record.Delivery.EventSHA256, ProductCode: code,
+		SourceID: selector.Source.ID, Dataset: selector.Source.Dataset, EventID: record.EventID, EventSHA256: record.Delivery.EventSHA256, ProductCode: code,
 		CatalogEventID: selector.EventID, CatalogInputRevision: selector.Source.Revision, CatalogGeneratedAt: selector.GeneratedAt,
 		RecordHash: record.Witness.RecordHash, CatalogInputBodySHA256: record.CatalogAnchor,
 		CaptureSnapshotID: record.SnapshotEventID, CaptureSourceRevision: record.SourceRevision, CaptureGeneratedAt: record.Witness.GeneratedAt,
-	}, true
+	}
 }
 
 // probeSourceCreationLinkReceipt is the protected, read-only status check for

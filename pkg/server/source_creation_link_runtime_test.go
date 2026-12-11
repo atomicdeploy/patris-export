@@ -1,0 +1,353 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/atomicdeploy/patris-export/pkg/appconfig"
+	"github.com/atomicdeploy/patris-export/pkg/canonical"
+	"github.com/atomicdeploy/patris-export/pkg/pricingcatalog"
+	"github.com/atomicdeploy/patris-export/pkg/pricingtransport"
+	"github.com/atomicdeploy/patris-export/pkg/recordpipe"
+	"github.com/atomicdeploy/patris-export/pkg/updateout"
+)
+
+const protectedFixtureOwner = "PATRIS_CREATION_LINK_FIXTURE_OWNER"
+const protectedFixtureNamespace = "digitalogic.ir:fixture-office:kala.db"
+
+func protectedRuntimeFixture(t *testing.T, origin string) (*Server, string, appconfig.Config, *canonical.Envelope, time.Time) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "outbox.json")
+	s, _, cfg := sourceDeliveryOutboxTestServer(t, path)
+	t.Setenv(protectedFixtureOwner, "test-owner-read")
+	cfg.Canonical.Enabled, cfg.Server.Watch = true, true
+	cfg.Database.Raw, cfg.Convert.Raw = false, false
+	cfg.Canonical.SourceID = "fixture-office"
+	cfg.Canonical.Pricing = pricingcatalog.Config{Mode: pricingcatalog.ModeDigitalogic, Digitalogic: pricingcatalog.DigitalogicConfig{
+		BaseURL: origin + "/wp-json/digitalogic", BearerTokenEnv: protectedFixtureOwner,
+	}}
+	cfg.SendUpdates.URL = origin + "/wp-json/digitalogic/patris/product-sync"
+	cfg.SendUpdates.CaptureProductCreations, cfg.SendUpdates.RequireContract = true, true
+	now := time.Date(2026, 12, 1, 12, 0, 0, 123456789, time.UTC)
+	baseline := ackSnapshotAt(t, []canonical.Product{{ProductCode: "100001987"}}, cfg.Canonical.SourceID, now)
+	cfg.SendUpdates.CreationLink = &updateout.CreationLinkConfig{
+		Enabled: true, SourceID: baseline.Source.ID, Dataset: baseline.Source.Dataset, ReceiverNamespace: protectedFixtureNamespace,
+		Baseline: updateout.CreationLinkBaseline{EventID: baseline.EventID, Revision: baseline.Source.Revision, GeneratedAt: baseline.GeneratedAt},
+	}
+	if err := s.config.Replace(cfg); err != nil {
+		t.Fatal(err)
+	}
+	return s, path, s.Config(), baseline, now
+}
+
+func TestProtectedCreationLinkConstructorFencesActivation(t *testing.T) {
+	s, path, fixture, baseline, now := protectedRuntimeFixture(t, "https://owner.invalid")
+	for _, test := range []struct {
+		name   string
+		change func(*appconfig.Config)
+	}{
+		{"wrong source", func(cfg *appconfig.Config) { cfg.SendUpdates.CreationLink.SourceID = "other" }},
+		{"wrong dataset", func(cfg *appconfig.Config) { cfg.SendUpdates.CreationLink.Dataset = "other.db" }},
+		{"remote origin", func(cfg *appconfig.Config) { cfg.SendUpdates.URL = "https://other.invalid/patris/product-sync" }},
+		{"raw viewer", func(cfg *appconfig.Config) { cfg.Convert.Raw = true }},
+		{"watch disabled", func(cfg *appconfig.Config) { cfg.Server.Watch = false }},
+		{"wrong baseline type", func(cfg *appconfig.Config) { cfg.SendUpdates.CreationLink.Baseline.EventID = "not-a-digest" }},
+		{"missing owner credential", func(cfg *appconfig.Config) {
+			cfg.Canonical.Pricing.Digitalogic.BearerTokenEnv = "PATRIS_FIXTURE_UNSET_CREATION"
+		}},
+		{"identical credential", func(cfg *appconfig.Config) {
+			cfg.Canonical.Pricing.Digitalogic.BearerTokenEnv = sourceDeliveryOutboxTestSecretEnv
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := s.Config()
+			test.change(&cfg)
+			if _, err := newProtectedCreationLinkRuntime(s, cfg); !errors.Is(err, errSourceProductLifecycleScope) {
+				t.Fatalf("failed to fence invalid activation: %v", err)
+			}
+		})
+	}
+	outbox, err := newSourceDeliveryOutbox(s, path)
+	if err != nil || outbox.productCreations.lifecycle.native.namespace != protectedFixtureNamespace || outbox.lifecycleWake != nil {
+		t.Fatalf("normal constructor did not bind protected runtime: %v", err)
+	}
+	wrong := ackSnapshotAt(t, []canonical.Product{{ProductCode: lifecycleFixtureCode}}, fixture.Canonical.SourceID, now)
+	event := sourceSnapshotEvent(recordpipe.Result{Contract: wrong}, "kala.db", now)
+	if err := outbox.enqueueWithObservation(fixture, event, now, now, true); !errors.Is(err, errSourceProductLifecycleScope) || outbox.state.Active != nil || outbox.productCreations.state.Seen != nil {
+		t.Fatalf("unmatched baseline obtained custody: %v", err)
+	}
+	reprojected := ackSnapshotAt(t, []canonical.Product{{ProductCode: "100001987"}}, fixture.Canonical.SourceID, now.Add(time.Second))
+	if reprojected.EventID == baseline.EventID {
+		t.Fatal("fixture did not produce a new full snapshot identity")
+	}
+	event = sourceSnapshotEvent(recordpipe.Result{Contract: reprojected}, "kala.db", now)
+	if err := outbox.enqueueWithObservation(fixture, event, now, now, true); err != nil || outbox.state.Active != nil || outbox.productCreations.captured != 0 {
+		t.Fatalf("the exact enrolled baseline must only seed existing identities: %v", err)
+	}
+	if !outbox.ordinaryCatalogAllowedWithCreationLink(baseline) || outbox.ordinaryCatalogAllowedWithCreationLink(wrong) {
+		t.Fatal("manual delivery may read known codes, not materialize an unseen one")
+	}
+}
+
+func TestProtectedCreationLinkCoverageOverflowRetainsAllIdentities(t *testing.T) {
+	s, path, cfg, baseline, start := protectedRuntimeFixture(t, "https://owner.invalid")
+	o, err := newSourceDeliveryOutbox(s, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observe := func(snapshot *canonical.Envelope, at time.Time) {
+		t.Helper()
+		event := sourceSnapshotEvent(recordpipe.Result{Contract: snapshot}, "kala.db", at)
+		if err := o.enqueueWithObservation(cfg, event, at, at, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe(baseline, start)
+	rows := []canonical.Product{{ProductCode: "100001987"}}
+	for i := 1; i <= creationLinkItemMax+1; i++ {
+		rows = append(rows, canonical.Product{ProductCode: fmt.Sprintf("%09d", 9000+i), Name: "Fixture part"})
+	}
+	latest := ackSnapshotAt(t, rows, cfg.Canonical.SourceID, start.Add(time.Second))
+	observe(latest, start.Add(time.Second))
+	if pending, _ := o.processOnce(); !pending || o.state.Active.FailureCode != "creation_link_coverage_incomplete" || o.state.Active.Attempts != 0 || len(o.productCreations.state.CatalogAnchors) != 0 || o.ordinaryCatalogAllowedWithCreationLink(latest) {
+		t.Fatal("overflow admitted a partial catalog or allowed a manual bypass")
+	}
+	reopened, err := newSourceDeliveryOutbox(s, path)
+	if err != nil || reopened.productCreations.captured != creationLinkItemMax+1 || reopened.state.Active.FailureCode != "creation_link_coverage_incomplete" {
+		t.Fatalf("overflow identities were stranded outside durable coverage: %v", err)
+	}
+}
+
+func TestProtectedCreationLinkNativeWordPressWirePin(t *testing.T) {
+	// This real Go vector was consumed by the independent disposable
+	// WordPress/WooCommerce/MariaDB receiver tests for REST and command WS.
+	const code = "000002347"
+	o, at := fixtureCreationLinkCatalog(t)
+	*at = at.Add(time.Second)
+	cfg := o.server.Config()
+	last := ackSnapshotAt(t, []canonical.Product{{ProductCode: "100001987"}, {ProductCode: lifecycleFixtureCode}, {ProductCode: code, Name: "برد & آداپتور"}}, cfg.Canonical.SourceID, *at)
+	event := sourceSnapshotEvent(recordpipe.Result{Contract: last}, "kala.db", at.Add(-time.Millisecond))
+	if err := o.enqueueWithObservation(cfg, event, *at, *at, true); err != nil {
+		t.Fatal(err)
+	}
+	prepared := fixtureReserveCreationLink(t, o)
+	frame := fixtureCreationLinkFrame(t, prepared)
+	for _, item := range frame.Items {
+		if item.ProductCode != code {
+			continue
+		}
+		packet, err := nativeWitnessPacket(prepared.Selector, item, o.productCreations.state.Seen[code])
+		if err != nil || prepared.Selector.CatalogInputBodySHA256 != "sha256:20c2d60214f1dc4849b24e54917ab04dc5248f7050b6fc4cafd8d71b616e4232" ||
+			packet.Selector.WitnessSHA256 != "sha256:1ae1b7f29ade93e1ed4868c40dfb8807a58e4e76d23e9e2cb5372c8ed8d6cab4" ||
+			lifecycleHash(packet.Status) != "63d3aa49758cd940a06a6dc0284abe3e72bca30760c7e0534f1277eeb1c07d03" {
+			t.Fatalf("normal worker byte projection drifted from the receiver's qualified vector: %v", err)
+		}
+		return
+	}
+	t.Fatal("native receiver's original Code was not framed")
+}
+
+func TestProtectedCreationLinkRestUnknownOnlyReadsAcrossRestart(t *testing.T) {
+	var mu sync.Mutex
+	var witnessWrites, catalogWrites, witnessReads, catalogReads int
+	var packet sourceCreationWitnessSelector
+	var bodyHash string
+	var anchor sourceCreationLinkAnchor
+	receiver := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		raw, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != http.MethodPost || r.Header.Get(updateout.ProductSyncSecretHeader) != "test-product-sync-secret" || r.Header.Get("Authorization") != "Bearer test-owner-read" {
+			t.Error("private transport did not apply distinct credentials")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		var members map[string]json.RawMessage
+		if json.Unmarshal(raw, &members) != nil {
+			t.Error("invalid request body")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if got := strings.HasSuffix(r.URL.Path, "/receipt"); got != (members["creation_link_witness_status_v1"] != nil || members["catalog_input_body_sha256"] != nil) {
+			t.Error("unexpected private operation route")
+		}
+		switch {
+		case members["creation_link_witness_v1"] != nil:
+			witnessWrites++
+			var envelope sourceCreationWitnessEnvelope
+			_ = json.Unmarshal(raw, &envelope)
+			p := envelope.Payload
+			packet = sourceCreationWitnessSelector{p.Original.EventID, p.Original.EventSHA256, p.Witness.CatalogInputBodySHA256, "sha256:" + lifecycleHash(raw)}
+			if packet.EventID != lifecycleFixtureID || p.Product == nil || p.Product.Title != "Fixture part" {
+				t.Error("witness did not retain the exact event and captured facts")
+			}
+			w.WriteHeader(http.StatusServiceUnavailable) // unknown after commit
+		case members["creation_link_witness_status_v1"] != nil:
+			witnessReads++
+			var status sourceCreationWitnessStatus
+			if json.Unmarshal(raw, &status) != nil || status.Witness != packet {
+				t.Error("witness lookup lost the original raw digest")
+			}
+			if witnessReads == 1 {
+				w.WriteHeader(http.StatusNotFound) // NOT a verified absence
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{
+				"schema": sourceCreationWitnessReceiptSchema, "namespace": protectedFixtureNamespace, "state": "committed",
+				"event_id": packet.EventID, "event_sha256": packet.EventSHA256, "catalog_input_body_sha256": packet.CatalogInputBodySHA256, "witness_sha256": packet.WitnessSHA256,
+			}})
+		case members["catalog_input_body_sha256"] != nil:
+			catalogReads++
+			selector, ok := anchor.selector()
+			frame, framed := anchor.frame(selector)
+			if !ok || !framed || string(raw) != anchor.StatusSelectorJSON || selector.CatalogInputBodySHA256 != bodyHash {
+				t.Error("catalog lookup did not use the exact retained selector")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if catalogReads <= protectedCreationLinkProbeSaturation+1 {
+				_, _ = w.Write([]byte(`{"success":true}`)) // generic 200 is unknown
+				return
+			}
+			item := frame.Items[0]
+			var wrapper creationLinkCatalogWrapper
+			_ = json.Unmarshal([]byte(selector.CreationLinkV1), &wrapper)
+			inner, _ := json.Marshal(sourceCreationLinkReceipt{
+				Schema: "digitalogic.product-creation-link-receipt.v1", Namespace: protectedFixtureNamespace, FrameSHA256: wrapper.FrameSHA256,
+				CatalogInputBodySHA256: bodyHash, SenderCoverageSHA256: anchor.SenderCoverageSHA256, ReceiverFloorSHA256: "sha256:" + strings.Repeat("d", 64), Catalog: frame.Catalog, Coverage: frame.Coverage,
+				Items: []sourceCreationLinkReceiptItem{{EventID: item.Event.EventID, EventSHA256: item.Event.EventSHA256, ProductCode: item.ProductCode,
+					RecordHash: item.RecordHash, Capture: item.Capture, State: "committed", Effect: "created_new_woo_product", ProductID: "42", MarkerID: strings.Repeat("c", 64)}},
+			})
+			_, _ = w.Write(fixtureCreationLinkStatusBody(t, anchor, string(inner)))
+		case members["creation_link_v1"] != nil:
+			catalogWrites++
+			bodyHash = "sha256:" + lifecycleHash(raw)
+			if bodyHash != packet.CatalogInputBodySHA256 || !strings.HasSuffix(string(raw), "\n") || witnessReads != 2 {
+				t.Error("catalog body dispatched before custody, or raw bytes changed")
+			}
+			w.WriteHeader(http.StatusServiceUnavailable) // unknown after commit
+		default:
+			t.Error("untyped write reached fixture")
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer receiver.Close()
+	s, path, cfg, baseline, now := protectedRuntimeFixture(t, receiver.URL)
+	clock := now
+	counts := func() [4]int {
+		mu.Lock()
+		defer mu.Unlock()
+		return [4]int{witnessWrites, catalogWrites, witnessReads, catalogReads}
+	}
+	open := func() *sourceDeliveryOutbox {
+		t.Helper()
+		o, err := newSourceDeliveryOutbox(s, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o.productCreations.lifecycle.native.client = receiver.Client()
+		o.now = func() time.Time { return clock }
+		return o
+	}
+	o := open()
+	observe := func(snapshot *canonical.Envelope) {
+		t.Helper()
+		at, _ := time.Parse(time.RFC3339Nano, snapshot.GeneratedAt)
+		if err := o.enqueueWithObservation(cfg, sourceSnapshotEvent(recordpipe.Result{Contract: snapshot}, "kala.db", at), at, at, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe(baseline)
+	observe(ackSnapshotAt(t, []canonical.Product{{ProductCode: "100001987"}, {ProductCode: lifecycleFixtureCode, Name: "Fixture part"}}, cfg.Canonical.SourceID, now.Add(time.Second)))
+	if pending, _ := o.processOnce(); !pending || counts() != [4]int{1, 0, 0, 0} {
+		t.Fatal("first write was not restricted to witness custody")
+	}
+	mu.Lock()
+	anchor = o.productCreations.state.CatalogAnchors[packet.CatalogInputBodySHA256]
+	mu.Unlock()
+	o = open()
+	for i := 0; i < 3; i++ {
+		o.processOnce() // witness missing, then committed, then one catalog write
+		clock = clock.Add(sourceDeliveryRetryMaximum)
+	}
+	if counts() != [4]int{1, 1, 2, 0} || !o.state.Active.OutcomeUnknown {
+		t.Fatal("a generic 404 retried a reserved write or lost unknown catalog custody")
+	}
+	o = open()
+	for i := 0; i <= protectedCreationLinkProbeSaturation; i++ {
+		if pending, _ := o.processOnce(); !pending || o.state.Active == nil {
+			t.Fatal("generic success was treated as a committed catalog receipt")
+		}
+		if i == 0 {
+			o = open()
+			if pending, due := o.processOnce(); !pending || due <= 0 || counts() != [4]int{1, 1, 2, 1} {
+				t.Fatal("restart discarded the stored read-only backoff")
+			}
+		}
+		clock = clock.Add(sourceDeliveryRetryMaximum)
+	}
+	if o.state.Active.ProbeAttempts != protectedCreationLinkProbeSaturation {
+		t.Fatal("read-only backoff counter did not saturate")
+	}
+	if pending, _ := o.processOnce(); pending || o.state.Active != nil || counts() != [4]int{1, 1, 2, protectedCreationLinkProbeSaturation + 2} || !o.productCreations.state.Seen[lifecycleFixtureCode].NativeWitness.CatalogOK {
+		t.Fatal("exact receipt did not clear the active slot and journal once")
+	}
+	o = open()
+	if pending, _ := o.processOnce(); pending || counts() != [4]int{1, 1, 2, protectedCreationLinkProbeSaturation + 2} {
+		t.Fatal("restart replayed a completed protected write")
+	}
+}
+
+type protectedFixtureSocket struct{ received string }
+
+func (*protectedFixtureSocket) Catalog(context.Context) (json.RawMessage, error) { return nil, nil }
+func (*protectedFixtureSocket) Close() error                                     { return nil }
+func (s *protectedFixtureSocket) Receive(_ context.Context, raw []byte) (json.RawMessage, error) {
+	s.received = string(raw)
+	return nil, &pricingtransport.Error{Code: "response_failed", OutcomeUnknown: true}
+}
+
+func TestProtectedCreationLinkCommandUnknownNeverFallsBackToWrite(t *testing.T) {
+	var requests atomic.Int32
+	receiver := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if !strings.HasSuffix(r.URL.Path, "/receipt") || r.Header.Get(updateout.ProductSyncSecretHeader) != "test-product-sync-secret" || r.Header.Get("Authorization") != "Bearer test-owner-read" {
+			t.Error("command disagreement caused a fallback write or lost authentication")
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer receiver.Close()
+	s, _, cfg, baseline, _ := protectedRuntimeFixture(t, receiver.URL)
+	cfg.Canonical.Pricing.Digitalogic.CommandWebSocketURL = "wss://" + strings.TrimPrefix(receiver.URL, "https://") + "/wordpress-ws"
+	socket := &protectedFixtureSocket{}
+	s.pricingCommands.factory = func(c pricingtransport.Config) (pricingCommandConnection, error) {
+		if c.OwnerToken != "test-owner-read" || c.Secret != "test-product-sync-secret" || c.SourceID != baseline.Source.ID || c.SourceDataset != baseline.Source.Dataset {
+			t.Fatal("wrong configured command socket identity")
+		}
+		return socket, nil
+	}
+	rt, err := newProtectedCreationLinkRuntime(s, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.client = receiver.Client()
+	raw, _ := json.MarshalIndent(baseline, "", "  ")
+	raw = append(raw, '\n')
+	if _, _, err := rt.write(context.Background(), cfg, raw, 1024); err == nil || socket.received != string(raw) || requests.Load() != 0 {
+		t.Fatal("unconfirmed command changed raw bytes or fell back to an HTTP write")
+	}
+	if _, status, err := rt.status(context.Background(), cfg, raw, 1024); err != nil || status != http.StatusNotFound || requests.Load() != 1 {
+		t.Fatal("status did not stay on the original authenticated read path")
+	}
+}

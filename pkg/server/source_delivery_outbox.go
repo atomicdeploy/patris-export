@@ -44,6 +44,10 @@ type sourceDeliveryOutboxEntry struct {
 	State            string    `json:"state"`
 	FailureCode      string    `json:"failure_code,omitempty"`
 	OutcomeUnknown   bool      `json:"outcome_unknown,omitempty"`
+	// Nonempty only for an enrolled creation-link input. An older reader
+	// must not treat a sealed write as a legacy replayable catalog request.
+	ProtectedCreationLink bool       `json:"protected_creation_link,omitempty"`
+	ProtectedNextProbeAt  *time.Time `json:"protected_next_probe_at,omitempty"`
 }
 
 type sourceDeliveryContractIdentity struct {
@@ -76,14 +80,24 @@ type sourceDeliveryOutbox struct {
 	productCreations        *sourceProductCreations
 	lifecycleWake           chan struct{}
 	lifecycleInFlight       bool
+	protectedInFlight       bool
 }
 
 func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox, error) {
+	if server != nil {
+		cfg := server.Config()
+		if creationLinkEnabled(cfg.SendUpdates) {
+			runtime, err := newProtectedCreationLinkRuntime(server, cfg)
+			if err != nil {
+				return nil, err
+			}
+			return newSourceDeliveryOutboxWithLifecycle(server, path, &sourceLifecycleBinding{scope: runtime.scope, native: runtime})
+		}
+	}
 	return newSourceDeliveryOutboxWithLifecycle(server, path, nil)
 }
 
-// The ordinary server constructor never supplies a binding. Only the reviewed
-// existing WordPress Events adapter may supply one after it is implemented.
+// Non-enrolled installations use the same catalog outbox without a binding.
 func newSourceDeliveryOutboxWithLifecycle(server *Server, path string, binding *sourceLifecycleBinding) (*sourceDeliveryOutbox, error) {
 	path = strings.TrimSpace(path)
 	if server == nil || path == "" {
@@ -102,6 +116,12 @@ func newSourceDeliveryOutboxWithLifecycle(server *Server, path string, binding *
 	if err := outbox.load(); err != nil {
 		return nil, err
 	}
+	if outbox.state.Active != nil && outbox.state.Active.ProtectedCreationLink && (binding == nil || binding.native == nil) {
+		return nil, errSourceProductLifecycleScope
+	}
+	if binding != nil && binding.native != nil && outbox.state.Active != nil && outbox.state.DestinationKey != binding.native.destination {
+		return nil, errSourceProductLifecycleScope
+	}
 	cfg := server.Config()
 	if binding != nil && !cfg.SendUpdates.CaptureProductCreations {
 		return nil, errSourceProductLifecycleScope
@@ -112,7 +132,7 @@ func newSourceDeliveryOutboxWithLifecycle(server *Server, path string, binding *
 		if err != nil {
 			return nil, err
 		}
-		if binding != nil {
+		if binding != nil && binding.native == nil {
 			outbox.lifecycleWake = make(chan struct{}, 1)
 		}
 	}
@@ -143,6 +163,9 @@ func (outbox *sourceDeliveryOutbox) enqueueWithObservation(cfg appconfig.Config,
 
 	outbox.mu.Lock()
 	defer outbox.mu.Unlock()
+	if outbox.state.Active != nil && outbox.state.Active.ProtectedCreationLink && outbox.state.DestinationKey != key {
+		return errSourceProductLifecycleScope
+	}
 	if filesystemObservation && cfg.SendUpdates.CaptureProductCreations {
 		// Both observations share the existing source lane, but only the catalog
 		// slot may coalesce. A retry after successful creation persistence is
@@ -150,6 +173,13 @@ func (outbox *sourceDeliveryOutbox) enqueueWithObservation(cfg appconfig.Config,
 		if err := outbox.captureProductObservationLocked(cfg, event.SnapshotContract, event.Contract.DeletedCodes, entry.SourceObservedAt, entry.QueuedAt); err != nil {
 			return err
 		}
+	}
+	if filesystemObservation && event.Type == "initial" && outbox.productCreations != nil && outbox.productCreations.lifecycle != nil &&
+		outbox.productCreations.lifecycle.native != nil && outbox.productCreations.lifecycle.native.matchesBaseline(event.SnapshotContract) {
+		// The publisher enrolled precisely this complete original baseline.
+		// The same initial observation seeds locally but is not a new push.
+		outbox.deliveredDestinationKey = key
+		return nil
 	}
 	if event.Type != "initial" && outbox.deliveredDestinationKey != key &&
 		(outbox.state.Active == nil || outbox.state.DestinationKey != key) {
@@ -224,6 +254,14 @@ func (outbox *sourceDeliveryOutbox) captureProductObservationLocked(cfg appconfi
 		return errSourceProductCreations
 	}
 	journal := outbox.productCreations
+	if journal.lifecycle != nil && journal.lifecycle.native != nil && journal.state.Seen == nil {
+		native := journal.lifecycle.native
+		if !native.matchesBaseline(snapshot) {
+			// The watcher cannot silently seed against an out-of-date or
+			// repriced receiver copy and thereby hide a genuine new product.
+			return errSourceProductLifecycleScope
+		}
+	}
 	before := journal.captured
 	if err := journal.observeAt(snapshot, deleted, observedAt, queuedAt); err != nil {
 		return err
@@ -359,7 +397,7 @@ func sourceDeliveryDestinationKey(cfg appconfig.Config) string {
 	if !sourceDeliveryOutboxConfigured(delivery) {
 		return ""
 	}
-	material, err := json.Marshal([]any{
+	fields := []any{
 		delivery.URL,
 		delivery.Method,
 		delivery.Format,
@@ -367,7 +405,11 @@ func sourceDeliveryDestinationKey(cfg appconfig.Config) string {
 		delivery.ProductSyncSecretEnv,
 		delivery.Headers,
 		cfg.Canonical,
-	})
+	}
+	if creationLinkEnabled(delivery) {
+		fields = append(fields, delivery.CreationLink)
+	}
+	material, err := json.Marshal(fields)
 	if err != nil {
 		return ""
 	}
@@ -470,6 +512,12 @@ func (outbox *sourceDeliveryOutbox) processOnce() (bool, time.Duration) {
 		_ = outbox.persistLocked()
 		outbox.mu.Unlock()
 		return true, sourceDeliveryRetryMaximum
+	}
+	if journal := outbox.productCreations; journal != nil && journal.lifecycle != nil && journal.lifecycle.native != nil {
+		if handled, pending, delay := outbox.processProtectedCreationLinkLocked(cfg, journal.lifecycle.native); handled {
+			outbox.mu.Unlock()
+			return pending, delay
+		}
 	}
 	entry := *outbox.state.Active
 	if sourceDeliveryEntryRequiresProbe(entry) {
@@ -781,6 +829,9 @@ func validateSourceDeliveryOutboxState(state sourceDeliveryOutboxState) error {
 	if len(state.DestinationKey) != sha256.Size*2 {
 		return errSourceDeliveryOutbox
 	}
+	if state.Latest != nil && state.Latest.ProtectedCreationLink {
+		return errSourceDeliveryOutbox
+	}
 	if _, err := hex.DecodeString(state.DestinationKey); err != nil {
 		return errSourceDeliveryOutbox
 	}
@@ -789,6 +840,9 @@ func validateSourceDeliveryOutboxState(state sourceDeliveryOutboxState) error {
 			continue
 		}
 		if entry.Attempts < 0 || entry.ProbeAttempts < 0 || entry.PreparedAt.IsZero() || entry.QueuedAt.IsZero() || entry.QueuedAt.Before(entry.PreparedAt) {
+			return errSourceDeliveryOutbox
+		}
+		if entry.ProtectedNextProbeAt != nil && (!entry.ProtectedCreationLink || !entry.OutcomeUnknown || entry.ProbeAttempts == 0 || entry.ProtectedNextProbeAt.IsZero()) {
 			return errSourceDeliveryOutbox
 		}
 		switch entry.State {

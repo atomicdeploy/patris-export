@@ -73,7 +73,7 @@ the broker, or accepted by a notification provider. These are separate receipts.
 Use the existing materializer and after-commit bridge for those downstream steps;
 do not create a second WooCommerce product from this journal or publish a shell.
 
-## Lifecycle handoff (source and fixtures only)
+## Protected WordPress lifecycle handoff
 
 The legacy `/ws` `initial` and `update` frames are viewer snapshots/diffs, not
 creation signals. A client asking for the reserved `patris.lifecycle`
@@ -83,8 +83,8 @@ must not fall back to `added`. A future WebSocket wake is not admission or
 acknowledgement; the consumer must use the existing journal and exactly bound
 receipts for durable delivery and recovery.
 
-Ordinary startup still uses capture-only `v2`, and no config setting installs a
-lifecycle transport. The reserved WordPress Events adapter owns authentication,
+Ordinary startup leaves the lifecycle transport off; capture alone still uses
+`v2`. The WordPress Events adapter owns authentication,
 signing, recipient capabilities, and transport admission. There is no Patris
 broker URL, new credential, direct provider call, or added server route. An
 explicitly bound receiver scope enables a `v3` journal in source fixtures. The
@@ -108,7 +108,8 @@ on both admit and status, without rebuilding the original lifecycle bytes.
 A coalesced catalog may have a different revision; an edited row may have a
 different hash. Neither can replace the original witness. Existing journals
 without the witness are held as-is if opened with this binding; rollback must
-not replace or downgrade the journal. Ordinary startup is still unbound.
+not replace or downgrade the journal. Startup is unbound unless explicitly
+enrolled as described below.
 The per-row item is not proof of the first **transmitted** catalog body or
 receiver commit. The protected adapter still needs to pin that body's exact
 hash, coverage and independent typed receipt before enabling a live effect.
@@ -145,16 +146,16 @@ This feature does not infer a Patris order/invoice or synthesize one from
 recent-sales aggregates. Keep WooCommerce and Patris order identities separate;
 Patris order/invoice emission requires its own authoritative source mapping.
 
-### Reserved catalog input (source fixture only)
+### Reserved catalog input
 
-The fixture preparer uses the ordinary updateout encoder to produce one exact
+The preparer uses the ordinary updateout encoder to produce one exact
 input body with the opaque `creation_link_v1` string. Its scope/revision/time
 describe the selected catalog input, not necessarily the earlier capture.
 Only the exact first row hash can be framed. Missing or changed rows are not
 represented as a new creation; a changed present row or ninth required row keeps
 its required bit when there is no corresponding frame item.
 
-The fixture can reserve that frame for the existing fresh active outbox slot.
+The worker reserves that frame for the existing fresh active outbox slot.
 The same atomic v4 journal write stores the exact typed status selector once
 and links each included first observation to it. A storage failure returns no
 body; restart or a newer coalesced latest slot keeps the original selector and
@@ -173,8 +174,8 @@ status client uses the existing authenticated `/product-sync/receipt` endpoint
 for either catalog input transport. Positive status must match the stored
 selector, sender coverage, enrolled namespace, every original item and native
 marker. Legacy generic responses and unavailable or malformed outcomes give no
-authority to repeat a write. Neither read path is installed by the ordinary
-catalog runner; both still need the single owned and qualified runtime binding.
+authority to repeat a write. Both reads are made by the existing catalog
+runner only when the protected runtime is explicitly bound.
 
 For witness admission, the V4 worker waits for the durable original catalog
 reservation, bound to the exact configured destination. A reservation from
@@ -192,5 +193,57 @@ original catalog tuple and both exact raw packet hashes. A native positive
 witness receipt is evidence of custody for the protected floor, never evidence
 of Woo commit, Telegram delivery, or permission to replay. An uncertain V4
 attempt permits only status; a different destination, later row or generic
-status cannot authorize a second write. Source tests and Go-generated fixture
-vectors intentionally do not install the transport or enable this runtime.
+status cannot authorize a second write.
+
+### Enrollment, status and recovery
+
+Enable only after a coordinated WordPress/Patris rollout. No additional URL,
+credential, queue, browser WebSocket topic or provider API is introduced.
+
+1. With capture off and the ordinary outbox reconciled, obtain a fresh fully
+   applied **full snapshot** receipt from the enrolled WordPress site. The
+   existing authenticated loopback refresh-and-wait path without a Product Code
+   submits a freshly built full canonical snapshot; its response alone is not
+   enrollment evidence. Publisher must independently confirm the current last
+   snapshot's original input event ID, revision, generation time and zero
+   pending/deferred rows. Never replay a previous snapshot for enrollment.
+2. The WordPress publisher enrolls one receiver namespace, source and dataset
+   against that exact snapshot. In the private Patris configuration set
+   `send_updates.capture_product_creations`, `send_updates.require_contract`
+   and `send_updates.creation_link.enabled` to `true`. Set the latter object's
+   `source_id`, `dataset`, `receiver_namespace`, and `baseline` with keys
+   `event_id`, `revision`, `generated_at` to the enrollment values. Use the
+   existing source-secret environment reference and distinct existing
+   Digitalogic owner-read bearer reference. Do not copy secret values into the
+   configuration, documentation or logs. Continue using the canonical,
+   non-raw watched database and same HTTPS pricing/catalog origin. The existing
+   command WSS writes are selected if configured on the same origin; both
+   typed status queries remain on the existing authenticated HTTPS `/receipt`.
+3. Use the normal managed launcher. Scope/destination changes require a restart;
+   a protected active entry refuses an unbound start. First observation must
+   match the enrolled snapshot revision and original identity at the enrolled
+   generation time, seeds existing identities silently,
+   and does not send the enrolled snapshot again. If it differs, hold the
+   proposed cut and reconcile the publisher's receipt and actual source; do not
+   erase or reseed a journal. With capture enabled, an authenticated manual
+   refresh-and-wait cannot send unseen or unconfirmed product identities.
+4. The worker admits each exact pre-write witness, then sends one separately
+   reserved catalog body. A lost or ambiguous response is resolved only by
+   the original typed selector, with bounded request duration and persistent
+   capped backoff. The probe counter saturates but reads continue after a long
+   outage. The typed Woo receipt settles the catalog slot; it does not prove a
+   notification. Downstream must verify actual broker and provider receipts,
+   including the original message ID before editing it. No status authorizes
+   another write of an uncertain attempt.
+
+**Coverage limit:** If more than eight eligible creations share one catalog
+input, the JSON frame exceeds its byte budget, or the original row hash no
+longer matches, the active input reports `creation_link_coverage_incomplete`.
+All original observations and latest catalog state are retained; no partial
+witness batch or ordinary fallback is sent. Check `source_delivery_outbox` in
+`/api/status`. Keep production enrollment off until an ordered continuation is
+qualified with the same WordPress receiver: it must preserve all original
+events and exact first-row hashes, leave the original full snapshot distinct,
+and prove that nine or more products settle once each without starving normal
+catalog updates. Do not clear the queue, raise only the producer's wire limit,
+or resend with fabricated lineage.
