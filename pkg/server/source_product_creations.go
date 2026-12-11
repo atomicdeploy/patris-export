@@ -61,6 +61,7 @@ type sourceProductCreation struct {
 	Delivery        *sourceLifecycleRecord `json:"lifecycle,omitempty"`
 	Witness         *sourceCreationWitness `json:"capture_witness,omitempty"`
 	CatalogAnchor   string                 `json:"catalog_anchor,omitempty"`
+	NativeWitness   *sourceNativeWitness   `json:"native_witness,omitempty"`
 }
 
 // Store only the parts not already retained on the creation record itself.
@@ -260,7 +261,8 @@ func validSourceProductCreations(state sourceProductCreationsState) bool {
 			if event.EventID != sourceProductCreationID(state.SourceID, state.Dataset, code) || event.ObservedAt.IsZero() ||
 				!validDiscoveryDigest(event.SourceRevision) || !validDiscoveryDigest(event.SnapshotEventID) ||
 				(lifecycle && !event.Delivery.valid(state, code, event)) || (!lifecycle && event.Delivery != nil) ||
-				(creationLink && !event.Witness.valid()) || (!creationLink && (event.Witness != nil || event.CatalogAnchor != "")) {
+				(creationLink && !event.Witness.valid()) || (!creationLink && (event.Witness != nil || event.CatalogAnchor != "" || event.NativeWitness != nil)) ||
+				(event.NativeWitness != nil && event.CatalogAnchor == "") {
 				return false
 			}
 		}

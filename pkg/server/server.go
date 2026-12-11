@@ -700,6 +700,7 @@ func preserveBrowserProtectedConfig(cfg, protected appconfig.Config) appconfig.C
 	cfg.SendUpdates.Headers = protected.SendUpdates.Headers
 	cfg.SendUpdates.Command = protected.SendUpdates.Command
 	cfg.SendUpdates.CaptureProductCreations = protected.SendUpdates.CaptureProductCreations
+	cfg.SendUpdates.CreationLink = protected.SendUpdates.CreationLink
 	cfg.Edge.TargetURL = preserveBrowserURL(cfg.Edge.TargetURL, protected.Edge.TargetURL)
 	cfg.Edge.Token = protected.Edge.Token
 	cfg.Extra = protected.Extra
@@ -747,6 +748,9 @@ func (s *Server) pricingCatalogProvider(cfg appconfig.Config) pricingcatalog.Pro
 }
 
 func (s *Server) replaceDataSource(path string, records []map[string]interface{}) error {
+	if creationLinkEnabled(s.Config().SendUpdates) {
+		return errSourceProductLifecycleScope
+	}
 	ds, err := datasource.NewDataSource(path, s.charMap, false)
 	if err != nil {
 		return err
@@ -919,6 +923,10 @@ func validateRuntimeConfigTransition(previous, current appconfig.Config, hadPrev
 	if hadPrevious && (previous.SendUpdates.CaptureProductCreations != current.SendUpdates.CaptureProductCreations ||
 		current.SendUpdates.CaptureProductCreations && previous.Canonical.SourceID != current.Canonical.SourceID) {
 		return fmt.Errorf("product creation capture and its source identity require a restart")
+	}
+	if hadPrevious && (creationLinkEnabled(previous.SendUpdates) || creationLinkEnabled(current.SendUpdates)) &&
+		sourceDeliveryDestinationKey(previous) != sourceDeliveryDestinationKey(current) {
+		return fmt.Errorf("creation link enrollment or protected delivery destination requires a restart")
 	}
 	return nil
 }
@@ -2012,6 +2020,11 @@ func (s *Server) handlePostRefreshWait(w http.ResponseWriter, r *http.Request, s
 		contract = s.selectFreshSourceDelivery(contract, productCode, cfg, deliveryConfig)
 		deliveryConfig.Mode = "changes"
 	}
+	if creationLinkEnabled(deliveryConfig) && !s.sourceDeliveryOutbox.ordinaryCatalogAllowedWithCreationLink(contract) {
+		terminalCode = "creation_link_observation_required"
+		writeRefreshWaitError(w, http.StatusConflict, false, contract.Source.Revision, terminalCode)
+		return
+	}
 
 	// The wait extension synchronously delivers this freshly projected canonical
 	// envelope. Calling Refresh here would also enqueue the legacy asynchronous
@@ -2791,6 +2804,11 @@ func (s *Server) dispatchUpdateObservation(event updateout.Event, preparedAt tim
 // delivery enqueue. A storage failure leaves the prior baseline intact so the
 // same source revision remains discoverable on the next observation.
 func (s *Server) dispatchUpdateAndCommitBaseline(result recordpipe.Result, event updateout.Event, preparedAt time.Time) error {
+	if creationLinkEnabled(s.Config().SendUpdates) {
+		// A viewer refresh has no filesystem observation. It must not publish
+		// a new Code or consume the shared watcher comparison baseline.
+		return nil
+	}
 	if err := s.dispatchUpdateEvent(event, preparedAt); err != nil {
 		return err
 	}

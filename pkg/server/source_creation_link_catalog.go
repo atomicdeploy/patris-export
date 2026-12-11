@@ -7,6 +7,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/atomicdeploy/patris-export/pkg/appconfig"
 	"github.com/atomicdeploy/patris-export/pkg/canonical"
 	"github.com/atomicdeploy/patris-export/pkg/updateout"
 )
@@ -89,7 +90,7 @@ func prepareCreationLinkCatalog(cfg updateout.Config, event updateout.Event, jou
 		seen[row.ProductCode] = true
 		rows = append(rows, [2]string{row.ProductCode, row.RecordHash})
 		record := journal.Seen[row.ProductCode]
-		if record == nil || record.Delivery.State == "committed" {
+		if record == nil || record.Delivery.State == "committed" || record.NativeWitness.catalogCommitted() {
 			continue
 		}
 		required[i/8] |= 1 << (i % 8)
@@ -230,6 +231,9 @@ func validSourceCreationLinkAnchors(state sourceProductCreationsState) bool {
 			if !bytes.Equal(expected, encoded) {
 				return false
 			}
+			if row.NativeWitness != nil && !row.NativeWitness.valid(selector, item, row) {
+				return false
+			}
 			linked[item.ProductCode] = true
 		}
 	}
@@ -250,7 +254,10 @@ func validSourceCreationLinkAnchors(state sourceProductCreationsState) bool {
 func (outbox *sourceDeliveryOutbox) reserveCreationLinkCatalog() (preparedCreationLinkCatalog, error) {
 	outbox.mu.Lock()
 	defer outbox.mu.Unlock()
-	cfg := outbox.server.Config()
+	return outbox.reserveCreationLinkCatalogLocked(outbox.server.Config())
+}
+
+func (outbox *sourceDeliveryOutbox) reserveCreationLinkCatalogLocked(cfg appconfig.Config) (preparedCreationLinkCatalog, error) {
 	active, journal := outbox.state.Active, outbox.productCreations
 	if active == nil || active.Attempts != 0 || active.OutcomeUnknown || active.State != "pending" ||
 		journal == nil || !cfg.SendUpdates.CaptureProductCreations || outbox.state.DestinationKey != sourceDeliveryDestinationKey(cfg) {

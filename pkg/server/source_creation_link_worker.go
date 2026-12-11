@@ -1,0 +1,258 @@
+package server
+
+import (
+	"context"
+	"maps"
+	"time"
+
+	"github.com/atomicdeploy/patris-export/pkg/appconfig"
+	"github.com/atomicdeploy/patris-export/pkg/canonical"
+	"github.com/atomicdeploy/patris-export/pkg/updateout"
+)
+
+// Saturate the counter, never the number of exact read-only attempts. The
+// separately persisted due time prevents future filesystem events or restart
+// from skipping the backoff. None of these probes can authorize a write.
+const protectedCreationLinkProbeSaturation = 12
+
+// Native custody is separate from the original lifecycle event and its
+// notification state. A protected write is always reserved before network I/O.
+type sourceNativeWitness struct {
+	ExactStatusJSON string     `json:"exact_status_json"`
+	Probes          int        `json:"probes"`
+	WitnessOK       bool       `json:"witness_ok"`
+	CatalogOK       bool       `json:"catalog_ok"`
+	NextProbeAt     *time.Time `json:"next_probe_at,omitempty"`
+}
+
+func (w *sourceNativeWitness) catalogCommitted() bool { return w != nil && w.CatalogOK }
+
+func nativeWitnessPacket(selector creationLinkCatalogSelector, item sourceCreationLinkItem, row *sourceProductCreation) (sourceCreationWitnessPacket, error) {
+	if row == nil || row.Witness == nil || row.Delivery == nil || row.CatalogAnchor != selector.CatalogInputBodySHA256 {
+		return sourceCreationWitnessPacket{}, errSourceProductLifecycleScope
+	}
+	facts, ok := decodeSourceCreationPublicFacts(row.Witness.PublicFactsJSON)
+	if !ok {
+		return sourceCreationWitnessPacket{}, errSourceProductLifecycleScope
+	}
+	return prepareSourceCreationWitnessPacket(sourceCreationLinkAdmission{
+		Item: item, Witness: creationLinkWitnessForRecord(selector, item.ProductCode, row), Product: facts,
+	})
+}
+
+func (w *sourceNativeWitness) valid(selector creationLinkCatalogSelector, item sourceCreationLinkItem, row *sourceProductCreation) bool {
+	if w == nil || w.Probes < 0 || w.Probes > protectedCreationLinkProbeSaturation || (w.CatalogOK && !w.WitnessOK) ||
+		(w.NextProbeAt != nil && (w.NextProbeAt.IsZero() || w.Probes == 0 || w.WitnessOK)) {
+		return false
+	}
+	packet, err := nativeWitnessPacket(selector, item, row)
+	return err == nil && string(packet.Status) == w.ExactStatusJSON
+}
+
+// processProtectedCreationLinkLocked returns with the existing outbox mutex
+// held. It shares the active/latest catalog slots and never sends the ordinary
+// catalog path for a reserved or ineligible protected creation input.
+func (outbox *sourceDeliveryOutbox) processProtectedCreationLinkLocked(cfg appconfig.Config, rt *protectedCreationLinkRuntime) (handled, pending bool, delay time.Duration) {
+	if outbox.protectedInFlight {
+		return true, true, outbox.retryDelay(1)
+	}
+	active := outbox.state.Active
+	j := outbox.productCreations
+	if active == nil || j == nil || j.state.Seen == nil || rt.destination != outbox.state.DestinationKey {
+		return true, active != nil, sourceDeliveryRetryMaximum
+	}
+	input := sourceDeliveryEntryContract(active)
+	if input == nil {
+		return true, true, sourceDeliveryRetryMaximum
+	}
+	for _, row := range input.Products {
+		if _, known := j.state.Seen[row.ProductCode]; !known {
+			// A pre-existing or damaged entry cannot bypass capture even if
+			// its frame would contain no requirements.
+			return true, true, sourceDeliveryRetryMaximum
+		}
+	}
+	var anchor sourceCreationLinkAnchor
+	var selector creationLinkCatalogSelector
+	for _, saved := range j.state.CatalogAnchors {
+		if candidate, ok := saved.selector(); ok && candidate.EventID == input.EventID {
+			anchor, selector = saved, candidate
+			break
+		}
+	}
+	if !active.ProtectedCreationLink || anchor.StatusSelectorJSON == "" {
+		prepared, err := prepareCreationLinkCatalog(cfg.SendUpdates, active.Event, j.state)
+		if err != nil {
+			return true, true, sourceDeliveryRetryMaximum
+		}
+		if !active.ProtectedCreationLink && prepared.Required == 0 {
+			// No new obligations in this input. The enrolled receiver still
+			// independently checks its existing ordinary-write floor.
+			return false, false, 0
+		}
+		if active.Attempts != 0 || active.OutcomeUnknown || prepared.Required == 0 || prepared.Required != prepared.Framed {
+			// Never claim or partially materialize an input with missing or
+			// ambiguous coverage. In particular the ninth row stays held.
+			active.ProtectedCreationLink = true
+			active.FailureCode = "creation_link_coverage_incomplete"
+			_ = outbox.persistLocked()
+			return true, true, sourceDeliveryRetryMaximum
+		}
+		active.ProtectedCreationLink, active.FailureCode = true, ""
+		prepared, err = outbox.reserveCreationLinkCatalogLocked(cfg)
+		if err != nil {
+			return true, true, outbox.retryDelay(1)
+		}
+		selector = prepared.Selector
+		anchor = j.state.CatalogAnchors[selector.CatalogInputBodySHA256]
+	}
+	frame, anchored := anchor.frame(selector)
+	if !anchored || anchor.DestinationKey != rt.destination || !selector.Source.SameIdentity(input.Source) || selector.GeneratedAt != input.GeneratedAt {
+		return true, true, sourceDeliveryRetryMaximum
+	}
+	ctx := outbox.server.backgroundCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if active.Attempts == 0 {
+		for _, item := range frame.Items {
+			row := j.state.Seen[item.ProductCode]
+			if row != nil && row.NativeWitness != nil && row.NativeWitness.WitnessOK {
+				continue
+			}
+			return true, true, outbox.processNativeWitnessLocked(ctx, cfg, rt, selector, item, row)
+		}
+		body, err := updateout.EncodeProductSyncWithCreationLink(cfg.SendUpdates, active.Event, selector.CreationLinkV1)
+		if err != nil || "sha256:"+lifecycleHash(body) != selector.CatalogInputBodySHA256 {
+			return true, true, sourceDeliveryRetryMaximum
+		}
+		active.Attempts, active.OutcomeUnknown, active.State = 1, true, "attempting"
+		if err := outbox.persistLocked(); err != nil {
+			return true, true, outbox.retryDelay(1)
+		}
+		// Even a successful transport response is not a native Woo marker.
+		// Only the next guarded read can advance active/latest.
+		outbox.protectedExchangeLocked(func() ([]byte, int, error) {
+			return rt.write(ctx, cfg, body, creationLinkReceiptMaxBytes)
+		})
+		return true, true, 0
+	}
+	now := outbox.now().UTC()
+	if active.ProtectedNextProbeAt != nil && active.ProtectedNextProbeAt.After(now) {
+		return true, true, active.ProtectedNextProbeAt.Sub(now)
+	}
+	active.ProbeAttempts = min(active.ProbeAttempts+1, protectedCreationLinkProbeSaturation)
+	due := now.Add(outbox.retryDelay(active.ProbeAttempts))
+	active.ProtectedNextProbeAt = &due
+	if err := outbox.persistLocked(); err != nil {
+		return true, true, outbox.retryDelay(active.ProbeAttempts)
+	}
+	status, code, err := outbox.protectedExchangeLocked(func() ([]byte, int, error) {
+		return rt.status(ctx, cfg, []byte(anchor.StatusSelectorJSON), creationLinkReceiptMaxBytes)
+	})
+	if err != nil || outbox.state.Active != active || outbox.state.DestinationKey != rt.destination {
+		return true, true, outbox.retryDelay(active.ProbeAttempts)
+	}
+	if _, err := decodeSourceCreationLinkReceipt(code, status, rt.namespace, anchor); err != nil {
+		return true, true, outbox.retryDelay(active.ProbeAttempts)
+	}
+	candidate := j.state
+	candidate.Seen = maps.Clone(candidate.Seen)
+	for _, item := range frame.Items {
+		row := candidate.Seen[item.ProductCode]
+		if row == nil || row.NativeWitness == nil || !row.NativeWitness.WitnessOK {
+			return true, true, sourceDeliveryRetryMaximum
+		}
+		updated, witness := *row, *row.NativeWitness
+		witness.CatalogOK, updated.NativeWitness = true, &witness
+		candidate.Seen[item.ProductCode] = &updated
+	}
+	if err := j.persist(candidate); err != nil {
+		return true, true, outbox.retryDelay(active.ProbeAttempts)
+	}
+	more, err := outbox.completeActiveLocked(*active, input.Source)
+	if err != nil {
+		return true, true, outbox.retryDelay(active.ProbeAttempts)
+	}
+	return true, more, 0
+}
+
+func (outbox *sourceDeliveryOutbox) processNativeWitnessLocked(ctx context.Context, cfg appconfig.Config, rt *protectedCreationLinkRuntime, selector creationLinkCatalogSelector, item sourceCreationLinkItem, row *sourceProductCreation) time.Duration {
+	packet, err := nativeWitnessPacket(selector, item, row)
+	if err != nil {
+		return sourceDeliveryRetryMaximum
+	}
+	active := outbox.state.Active
+	journal := outbox.productCreations
+	next := *row
+	first := row.NativeWitness == nil
+	state := sourceNativeWitness{ExactStatusJSON: string(packet.Status)}
+	if !first {
+		state = *row.NativeWitness
+		if state.ExactStatusJSON != string(packet.Status) {
+			return sourceDeliveryRetryMaximum
+		}
+		now := outbox.now().UTC()
+		if state.NextProbeAt != nil && state.NextProbeAt.After(now) {
+			return state.NextProbeAt.Sub(now)
+		}
+		state.Probes = min(state.Probes+1, protectedCreationLinkProbeSaturation)
+		due := now.Add(outbox.retryDelay(state.Probes))
+		state.NextProbeAt = &due
+	}
+	next.NativeWitness = &state
+	if err := journal.replaceLifecycleRecord(item.ProductCode, &next); err != nil {
+		return outbox.retryDelay(1)
+	}
+	answer, code, err := outbox.protectedExchangeLocked(func() ([]byte, int, error) {
+		if first {
+			return rt.write(ctx, cfg, packet.Body, lifecycleMaxReceiptBytes)
+		}
+		return rt.status(ctx, cfg, []byte(state.ExactStatusJSON), lifecycleMaxReceiptBytes)
+	})
+	if err != nil || outbox.state.Active != active || outbox.state.DestinationKey != rt.destination ||
+		!positiveSourceCreationWitnessReceipt(code, answer, rt.namespace, packet.Selector, first) {
+		return outbox.retryDelay(max(1, state.Probes))
+	}
+	committed := state
+	committed.WitnessOK, committed.NextProbeAt = true, nil
+	confirmed := next
+	confirmed.NativeWitness = &committed
+	if err := journal.replaceLifecycleRecord(item.ProductCode, &confirmed); err != nil {
+		return outbox.retryDelay(1)
+	}
+	return 0
+}
+
+func (outbox *sourceDeliveryOutbox) protectedExchangeLocked(exchange func() ([]byte, int, error)) ([]byte, int, error) {
+	outbox.protectedInFlight = true
+	outbox.mu.Unlock()
+	defer func() {
+		outbox.mu.Lock()
+		outbox.protectedInFlight = false
+	}()
+	return exchange()
+}
+
+// The existing synchronous Excel/manual delivery can use a known catalog row,
+// but cannot send an unseen Code or a Code awaiting its exact watcher proof.
+// The WordPress independent floor remains authoritative if a concurrent native
+// admission starts before the manual receive reaches the server.
+func (outbox *sourceDeliveryOutbox) ordinaryCatalogAllowedWithCreationLink(input *canonical.Envelope) bool {
+	if outbox == nil || input == nil {
+		return false
+	}
+	outbox.mu.Lock()
+	defer outbox.mu.Unlock()
+	j := outbox.productCreations
+	if j == nil || j.lifecycle == nil || j.lifecycle.native == nil || j.state.Seen == nil || j.state.SourceID != input.Source.ID || j.state.Dataset != input.Source.Dataset {
+		return false
+	}
+	for _, product := range input.Products {
+		event, seen := j.state.Seen[product.ProductCode]
+		if !seen || (event != nil && !event.NativeWitness.catalogCommitted()) {
+			return false
+		}
+	}
+	return true
+}

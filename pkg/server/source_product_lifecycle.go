@@ -35,6 +35,7 @@ type sourceLifecycleBinding struct {
 	channels     []string
 	exchange     func(context.Context, sourceLifecycleOperation, []byte) (sourceLifecycleReply, error)
 	creationLink func(context.Context, sourceLifecycleOperation, []byte, sourceCreationLinkAdmission) (sourceLifecycleReply, error)
+	native       *protectedCreationLinkRuntime
 }
 
 type sourceLifecycleOperation string
@@ -64,15 +65,16 @@ func (proof *sourceLifecycleAbsence) matches(scope string, record *sourceProduct
 }
 
 func (binding *sourceLifecycleBinding) valid() bool {
-	hasOneExchange := (binding.exchange != nil) != (binding.creationLink != nil)
-	return hasOneExchange && validLifecycleText(binding.scope) && validLifecycleChannels(binding.channels)
+	hasLegacyExchange := (binding.exchange != nil) != (binding.creationLink != nil)
+	hasNativeExchange := binding.native != nil && binding.exchange == nil && binding.creationLink == nil
+	return (hasNativeExchange || (binding.native == nil && hasLegacyExchange)) && validLifecycleText(binding.scope) && validLifecycleChannels(binding.channels)
 }
 
 func (binding *sourceLifecycleBinding) journalSchema() string {
 	if binding == nil {
 		return sourceProductCreationsSchema
 	}
-	if binding.creationLink != nil {
+	if binding.creationLink != nil || binding.native != nil {
 		return sourceProductCreationLinkSchema
 	}
 	return sourceProductLifecycleSchema
