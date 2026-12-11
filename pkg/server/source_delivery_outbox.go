@@ -46,8 +46,9 @@ type sourceDeliveryOutboxEntry struct {
 	OutcomeUnknown   bool      `json:"outcome_unknown,omitempty"`
 	// Nonempty only for an enrolled creation-link input. An older reader
 	// must not treat a sealed write as a legacy replayable catalog request.
-	ProtectedCreationLink bool       `json:"protected_creation_link,omitempty"`
-	ProtectedNextProbeAt  *time.Time `json:"protected_next_probe_at,omitempty"`
+	ProtectedCreationLink bool                        `json:"protected_creation_link,omitempty"`
+	ProtectedNextProbeAt  *time.Time                  `json:"protected_next_probe_at,omitempty"`
+	CreationContinuation  *sourceCreationContinuation `json:"creation_continuation,omitempty"`
 }
 
 type sourceDeliveryContractIdentity struct {
@@ -878,6 +879,9 @@ func validateSourceDeliveryOutboxState(state sourceDeliveryOutboxState) error {
 			return errSourceDeliveryOutbox
 		}
 		if entry.ProtectedNextProbeAt != nil && (!entry.ProtectedCreationLink || !entry.OutcomeUnknown || entry.ProbeAttempts == 0 || entry.ProtectedNextProbeAt.IsZero()) {
+			return errSourceDeliveryOutbox
+		}
+		if entry.CreationContinuation != nil && (!entry.ProtectedCreationLink || !entry.CreationContinuation.valid(entry.Event.SnapshotContract)) {
 			return errSourceDeliveryOutbox
 		}
 		switch entry.State {

@@ -414,6 +414,23 @@ func ChangeEnvelope(snapshot *Envelope, changes *recorddiff.ChangeSet) *Envelope
 	return envelope
 }
 
+// RetimeSnapshot makes a distinct transport envelope for an already verified
+// full snapshot. This does not change any product, revision or original capture
+// time. A caller must separately prove that the new time is permitted by its
+// receiver and persist the original and derived identities before sending.
+func RetimeSnapshot(snapshot *Envelope, at time.Time) (*Envelope, error) {
+	if err := ValidateEnvelopeIdentity(snapshot); err != nil {
+		return nil, err
+	}
+	if at.IsZero() {
+		return nil, fmt.Errorf("transport generation time is required")
+	}
+	result := cloneEnvelope(snapshot)
+	result.GeneratedAt = at.UTC().Format(time.RFC3339Nano)
+	result.EventID = eventID(result)
+	return result, nil
+}
+
 func sourceRevision(products []Product, categories []Category, excludedCodes, quarantinedCodes []string) string {
 	revision, _ := sourceRevisionContext(context.Background(), products, categories, excludedCodes, quarantinedCodes)
 	return revision

@@ -61,6 +61,11 @@ func (outbox *sourceDeliveryOutbox) processProtectedCreationLinkLocked(cfg appco
 	if active == nil || j == nil || j.state.Seen == nil || rt.destination != outbox.state.DestinationKey {
 		return true, active != nil, sourceDeliveryRetryMaximum
 	}
+	if active.CreationContinuation != nil {
+		// A persisted plan never falls back to the original broad input. The
+		// owner-qualified continuation worker must explicitly finish the parts.
+		return true, true, sourceDeliveryRetryMaximum
+	}
 	input := sourceDeliveryEntryContract(active)
 	if input == nil {
 		return true, true, sourceDeliveryRetryMaximum
