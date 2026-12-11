@@ -20,6 +20,7 @@ import (
 const (
 	sourceProductCreationsSchema       = "patris.source-product-creations/v2"
 	sourceProductLifecycleSchema       = "patris.source-product-creations/v3"
+	sourceProductCreationLinkSchema    = "patris.source-product-creations/v4"
 	sourceProductCreationsLegacySchema = "patris.source-product-creations/v1"
 	sourceProductCreationsLimit        = 36 << 20
 )
@@ -47,6 +48,9 @@ type sourceProductCreationsState struct {
 	// Null values are silently recorded identities. Non-null values represent
 	// immutable first observations awaiting a future broker handoff.
 	Seen map[string]*sourceProductCreation `json:"seen"`
+	// Reserved wire anchors are stored once per catalog body, not once per
+	// Code. They do not prove a successful send or Woo commit.
+	CatalogAnchors map[string]sourceCreationLinkAnchor `json:"catalog_anchors,omitempty"`
 }
 
 type sourceProductCreation struct {
@@ -55,6 +59,24 @@ type sourceProductCreation struct {
 	SnapshotEventID string                 `json:"snapshot_event_id"`
 	ObservedAt      time.Time              `json:"source_observed_at"`
 	Delivery        *sourceLifecycleRecord `json:"lifecycle,omitempty"`
+	Witness         *sourceCreationWitness `json:"capture_witness,omitempty"`
+	CatalogAnchor   string                 `json:"catalog_anchor,omitempty"`
+}
+
+// Store only the parts not already retained on the creation record itself.
+// The original message's exact bytes, scope, snapshot ID and revision do not
+// change and are never regenerated from this witness.
+type sourceCreationWitness struct {
+	GeneratedAt string `json:"generated_at"`
+	RecordHash  string `json:"record_hash"`
+}
+
+func (w *sourceCreationWitness) valid() bool {
+	if w == nil || !validDiscoveryDigest(w.RecordHash) {
+		return false
+	}
+	_, err := time.Parse(time.RFC3339Nano, w.GeneratedAt)
+	return err == nil
 }
 
 func openSourceProductCreations(path string) (*sourceProductCreations, error) {
@@ -100,8 +122,8 @@ func openSourceProductCreationsWithLifecycle(path string, binding *sourceLifecyc
 	if !validSourceProductCreations(journal.state) {
 		return nil, errSourceProductCreations
 	}
-	if binding == nil && journal.state.Schema != sourceProductCreationsSchema ||
-		binding != nil && (journal.state.Schema != sourceProductLifecycleSchema || journal.state.LifecycleScope != binding.scope) {
+	if journal.state.Schema != binding.journalSchema() ||
+		binding != nil && journal.state.LifecycleScope != binding.scope {
 		return nil, errSourceProductLifecycleScope
 	}
 	for _, event := range journal.state.Seen {
@@ -218,7 +240,8 @@ func uniqueSourceCreationJournalObject(dec *json.Decoder, depth int) bool {
 }
 
 func validSourceProductCreations(state sourceProductCreationsState) bool {
-	lifecycle := state.Schema == sourceProductLifecycleSchema
+	creationLink := state.Schema == sourceProductCreationLinkSchema
+	lifecycle := creationLink || state.Schema == sourceProductLifecycleSchema
 	if (!lifecycle && (state.Schema != sourceProductCreationsSchema || state.LifecycleScope != "")) ||
 		(lifecycle && !validLifecycleText(state.LifecycleScope)) || state.Seen == nil || !validDiscoveryKey(state.SourceID) || !validDiscoveryKey(state.Dataset) {
 		return false
@@ -230,12 +253,13 @@ func validSourceProductCreations(state sourceProductCreationsState) bool {
 		if event != nil {
 			if event.EventID != sourceProductCreationID(state.SourceID, state.Dataset, code) || event.ObservedAt.IsZero() ||
 				!validDiscoveryDigest(event.SourceRevision) || !validDiscoveryDigest(event.SnapshotEventID) ||
-				(lifecycle && !event.Delivery.valid(state, code, event)) || (!lifecycle && event.Delivery != nil) {
+				(lifecycle && !event.Delivery.valid(state, code, event)) || (!lifecycle && event.Delivery != nil) ||
+				(creationLink && !event.Witness.valid()) || (!creationLink && (event.Witness != nil || event.CatalogAnchor != "")) {
 				return false
 			}
 		}
 	}
-	return true
+	return validSourceCreationLinkAnchors(state)
 }
 
 func validDiscoveryKey(key string) bool {
@@ -273,11 +297,10 @@ func (journal *sourceProductCreations) observeAt(snapshot *canonical.Envelope, d
 	candidate := journal.state
 	if seed {
 		candidate = sourceProductCreationsState{
-			Schema: sourceProductCreationsSchema, SourceID: snapshot.Source.ID,
+			Schema: journal.lifecycle.journalSchema(), SourceID: snapshot.Source.ID,
 			Dataset: snapshot.Source.Dataset, Seen: make(map[string]*sourceProductCreation),
 		}
 		if journal.lifecycle != nil {
-			candidate.Schema = sourceProductLifecycleSchema
 			candidate.LifecycleScope = journal.lifecycle.scope
 		}
 	} else if candidate.SourceID != snapshot.Source.ID || candidate.Dataset != snapshot.Source.Dataset {
@@ -285,7 +308,7 @@ func (journal *sourceProductCreations) observeAt(snapshot *canonical.Envelope, d
 	}
 	additions := make(map[string]*sourceProductCreation)
 	captured := 0
-	record := func(code string, create bool) {
+	record := func(code, recordHash string, create bool) {
 		if _, ok := candidate.Seen[code]; ok {
 			return
 		}
@@ -295,30 +318,34 @@ func (journal *sourceProductCreations) observeAt(snapshot *canonical.Envelope, d
 		additions[code] = nil
 		if !seed && create {
 			captured++
-			additions[code] = &sourceProductCreation{
+			creation := &sourceProductCreation{
 				EventID:        sourceProductCreationID(candidate.SourceID, candidate.Dataset, code),
 				SourceRevision: snapshot.Source.Revision, SnapshotEventID: snapshot.EventID,
 				ObservedAt: observedAt.UTC(),
 			}
+			if candidate.Schema == sourceProductCreationLinkSchema {
+				creation.Witness = &sourceCreationWitness{GeneratedAt: snapshot.GeneratedAt, RecordHash: recordHash}
+			}
+			additions[code] = creation
 		}
 	}
 	// Mark every already-observed protected identity silently. Resolving a
 	// classification or quarantine later is not a new product creation.
 	for _, category := range snapshot.Categories {
-		record(category.CategoryCode, false)
+		record(category.CategoryCode, "", false)
 	}
 	for _, codes := range [][]string{snapshot.ExcludedCodes, snapshot.QuarantinedCodes} {
 		for _, code := range codes {
-			record(code, false)
+			record(code, "", false)
 		}
 	}
 	for _, tombstone := range deleted {
 		if tombstone.Deleted {
-			record(tombstone.ProductCode, false)
+			record(tombstone.ProductCode, "", false)
 		}
 	}
 	for _, product := range snapshot.Products {
-		record(product.ProductCode, true)
+		record(product.ProductCode, product.RecordHash, true)
 	}
 	if !seed && len(additions) == 0 {
 		return nil

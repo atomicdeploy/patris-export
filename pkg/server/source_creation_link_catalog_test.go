@@ -1,0 +1,177 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/atomicdeploy/patris-export/pkg/canonical"
+	"github.com/atomicdeploy/patris-export/pkg/recordpipe"
+)
+
+func fixtureCreationLinkCatalog(t *testing.T) (*sourceDeliveryOutbox, *time.Time) {
+	t.Helper()
+	return lifecycleFixture(t, &sourceLifecycleBinding{scope: "fixture-wp", creationLink: func(context.Context, sourceLifecycleOperation, []byte, sourceCreationLinkItem) (sourceLifecycleReply, error) {
+		t.Fatal("an offline catalog preparation invoked a transport")
+		return sourceLifecycleReply{}, nil
+	}})
+}
+
+func fixtureCreationLinkFrame(t *testing.T, prepared preparedCreationLinkCatalog) creationLinkCatalogFrame {
+	t.Helper()
+	var wrapper creationLinkCatalogWrapper
+	if json.Unmarshal([]byte(prepared.Selector.CreationLinkV1), &wrapper) != nil || wrapper.Schema != "patris.product-creation-link.v1" {
+		t.Fatal("missing opaque typed frame")
+	}
+	raw, err := base64.StdEncoding.DecodeString(wrapper.FrameBase64)
+	if err != nil || lifecycleHash(raw) != wrapper.FrameSHA256 {
+		t.Fatal("incorrect raw frame hash")
+	}
+	var frame creationLinkCatalogFrame
+	if json.Unmarshal(raw, &frame) != nil || frame.Schema != "patris.product-creation-link.frame.v1" {
+		t.Fatal("incorrect frame schema")
+	}
+	return frame
+}
+
+func TestCreationLinkCatalogFreezesWireBytesAndDistinctRevisions(t *testing.T) {
+	o, now := fixtureCreationLinkCatalog(t)
+	journal := o.productCreations
+	first := journal.state.Seen[lifecycleFixtureCode]
+	originalBytes := bytes.Clone(first.Delivery.EventBytes)
+	cfg := o.server.Config().SendUpdates
+	*now = now.Add(time.Second)
+	latest := ackSnapshotAt(t, []canonical.Product{{ProductCode: "100001987", Name: "برد<&>\u2028\u2029"}, {ProductCode: lifecycleFixtureCode}}, journal.state.SourceID, *now)
+	event := sourceSnapshotEvent(recordpipe.Result{Contract: latest}, "kala.db", now.Add(-time.Millisecond))
+	prepared, err := prepareCreationLinkCatalog(cfg, event, journal.state)
+	if err != nil || prepared.Framed != 1 || prepared.Required != 1 {
+		t.Fatalf("failed to bind exact row across a coalesced revision: %v", err)
+	}
+	frame := fixtureCreationLinkFrame(t, prepared)
+	item := frame.Items[0]
+	if item.Capture.SourceRevision == frame.Catalog.Revision || item.Capture.SnapshotID == frame.Catalog.EventID || item.RecordHash != first.Witness.RecordHash || !bytes.Equal(item.Event.EventBytes, originalBytes) {
+		t.Fatal("creation capture is not the exact old witness, independent of the catalog anchor")
+	}
+	var body struct {
+		CreationLink string `json:"creation_link_v1"`
+		EventID      string `json:"event_id"`
+	}
+	if !bytes.HasSuffix(prepared.Body, []byte("\n")) || json.Unmarshal(prepared.Body, &body) != nil || body.CreationLink != prepared.Selector.CreationLinkV1 ||
+		body.EventID != frame.Catalog.EventID || prepared.Selector.CatalogInputBodySHA256 != "sha256:"+lifecycleHash(prepared.Body) || latest.Extensions != nil {
+		t.Fatal("exact prepared wire body, selector, or ordinary projection changed")
+	}
+	status, err := prepared.Selector.marshalStatus()
+	var selector creationLinkCatalogSelector
+	if err != nil || json.Unmarshal(status, &selector) != nil || selector.CreationLinkV1 != body.CreationLink || selector.EventID != body.EventID ||
+		selector.CatalogInputBodySHA256 != prepared.Selector.CatalogInputBodySHA256 || !selector.Source.SameIdentity(latest.Source) || selector.GeneratedAt != latest.GeneratedAt {
+		t.Fatal("status did not retain the sent body hash and exact input tuple")
+	}
+	*now = now.Add(time.Second)
+	edited := ackSnapshotAt(t, []canonical.Product{{ProductCode: lifecycleFixtureCode, Name: "edited itself"}}, journal.state.SourceID, *now)
+	editedEvent := sourceSnapshotEvent(recordpipe.Result{Contract: edited}, "kala.db", now.Add(-time.Millisecond))
+	editedBody, err := prepareCreationLinkCatalog(cfg, editedEvent, journal.state)
+	if err != nil || editedBody.Framed != 0 || editedBody.Required != 1 || fixtureCreationLinkFrame(t, editedBody).Coverage.RequiredBase64 != "AQ==" {
+		t.Fatalf("changed row should remain held, not mint a different creation: %v", err)
+	}
+}
+
+func TestCreationLinkCatalogNinthRequiredRowRemainsHeld(t *testing.T) {
+	o, now := fixtureCreationLinkCatalog(t)
+	journal := o.productCreations
+	*now = now.Add(time.Second)
+	products := []canonical.Product{{ProductCode: lifecycleFixtureCode}}
+	for i := 0; i < 8; i++ {
+		products = append(products, canonical.Product{ProductCode: fmt.Sprintf("20000100%d", i)})
+	}
+	snapshot := ackSnapshotAt(t, products, journal.state.SourceID, *now)
+	if err := journal.observeAt(snapshot, nil, now.Add(-time.Millisecond), *now); err != nil {
+		t.Fatal(err)
+	}
+	cfg := o.server.Config().SendUpdates
+	event := sourceSnapshotEvent(recordpipe.Result{Contract: snapshot}, "kala.db", now.Add(-time.Millisecond))
+	prepared, err := prepareCreationLinkCatalog(cfg, event, journal.state)
+	if err != nil || prepared.Framed != 8 || prepared.Required != 9 || fixtureCreationLinkFrame(t, prepared).Coverage.RequiredBase64 != "/wE=" {
+		t.Fatalf("overflow removed a required row from the committed bitmap: %v", err)
+	}
+	if err := o.enqueue(o.server.Config(), event, *now, *now); err != nil {
+		t.Fatal(err)
+	}
+	o.mu.Lock()
+	baseline := *o.state.Active
+	_, err = o.completeActiveLocked(baseline, sourceDeliveryEntryContract(&baseline).Source)
+	o.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first, err := o.reserveCreationLinkCatalog(); err != nil || first.Framed != 8 || first.Required != 9 {
+		t.Fatalf("first exact catalog anchor did not preserve the overflow hold: %v", err)
+	}
+	if second, err := o.reserveCreationLinkCatalog(); err == nil || len(second.Body) != 0 {
+		t.Fatal("an unframed ninth item got a second reservation under the same catalog event ID")
+	}
+}
+
+func TestCreationLinkCatalogReservationIsAtomicAndSurvivesLatestAndRestart(t *testing.T) {
+	o, now := fixtureCreationLinkCatalog(t)
+	journal := o.productCreations
+	// This local fixture marks the silent initial catalog baseline as accepted
+	// before reserving the queued first creation. No real transport runs.
+	o.mu.Lock()
+	baseline := *o.state.Active
+	_, err := o.completeActiveLocked(baseline, sourceDeliveryEntryContract(&baseline).Source)
+	o.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	journalPath := journal.path
+	before, err := os.ReadFile(journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal.path = t.TempDir() // an existing directory cannot be replaced by the file
+	failed, err := o.reserveCreationLinkCatalog()
+	if err == nil || len(failed.Body) != 0 || journal.state.Seen[lifecycleFixtureCode].CatalogAnchor != "" || len(journal.state.CatalogAnchors) != 0 {
+		t.Fatalf("failed persistence released a body or modified in-memory ancestry: %v", err)
+	}
+	journal.path = journalPath
+	kept, err := os.ReadFile(journalPath)
+	if err != nil || !bytes.Equal(kept, before) {
+		t.Fatal("original durable journal changed after failed reservation")
+	}
+	prepared, err := o.reserveCreationLinkCatalog()
+	if err != nil || prepared.Framed != 1 {
+		t.Fatalf("failed to durably reserve the active first anchor: %v", err)
+	}
+	digest := prepared.Selector.CatalogInputBodySHA256
+	if journal.state.Seen[lifecycleFixtureCode].CatalogAnchor != digest {
+		t.Fatal("anchor and source record were not committed together")
+	}
+	if second, err := o.reserveCreationLinkCatalog(); err == nil || len(second.Body) != 0 {
+		t.Fatal("a reserved event was made available for blind retransmission")
+	}
+	cfg := o.server.Config()
+	for i := 1; i <= 2; i++ {
+		*now = now.Add(time.Second)
+		snapshot := ackSnapshotAt(t, []canonical.Product{{ProductCode: "100001987", Name: fmt.Sprint(i)}, {ProductCode: lifecycleFixtureCode}}, journal.state.SourceID, *now)
+		event := sourceSnapshotEvent(recordpipe.Result{Contract: snapshot}, "kala.db", now.Add(-time.Millisecond))
+		if err := o.enqueueWithObservation(cfg, event, *now, *now, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reopened, err := newSourceDeliveryOutboxWithLifecycle(o.server, o.path, journal.lifecycle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := reopened.productCreations.state
+	retained := read.CatalogAnchors[read.Seen[lifecycleFixtureCode].CatalogAnchor]
+	selector, exact := retained.selector()
+	if !exact || sourceDeliveryEntryContract(reopened.state.Latest).EventID == selector.EventID || selector.CatalogInputBodySHA256 != digest ||
+		selector.CreationLinkV1 != prepared.Selector.CreationLinkV1 || retained.SenderCoverageSHA256 != prepared.SenderCoverageSHA256 {
+		t.Fatal("newer coalesced slot or restart displaced the reserved selector")
+	}
+}

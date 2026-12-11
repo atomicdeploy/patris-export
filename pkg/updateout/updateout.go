@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/atomicdeploy/patris-export/pkg/canonical"
 	"github.com/atomicdeploy/patris-export/pkg/recorddiff"
@@ -866,6 +867,58 @@ func encode(cfg Config, event Event) ([]byte, string, error) {
 		return nil, "", err
 	}
 	return append(data, '\n'), "application/json; charset=utf-8", nil
+}
+
+// EncodeProductSyncWithCreationLink prepares the exact catalog bytes for a
+// separately authorized creation-link admission. This performs no delivery.
+// REST and command WebSocket must consume these bytes without re-encoding.
+func EncodeProductSyncWithCreationLink(cfg Config, event Event, compactFrame string) ([]byte, error) {
+	cfg = Normalize(cfg)
+	contract := selectedContract(cfg, event)
+	if cfg.Format != "json" || contract == nil || contract.Schema != canonical.ContractName || event.Raw {
+		return nil, errInvalidDestination
+	}
+	quoted, err := quoteCreationLinkValue(compactFrame)
+	if err != nil {
+		return nil, err
+	}
+	// Copy extensions; never add the capability field to a viewer or shared
+	// catalog contract, or reinterpret an opaque field from a remote source.
+	newContract := *contract
+	extensions := make(canonical.JSONExtensions)
+	if contract.Extensions != nil {
+		for key, value := range *contract.Extensions {
+			extensions[key] = value
+		}
+	}
+	if _, exists := extensions["creation_link_v1"]; exists {
+		return nil, errInvalidDestination
+	}
+	extensions["creation_link_v1"] = quoted
+	newContract.Extensions = &extensions
+	if (cfg.Mode == "full" || event.Type == "initial") && event.SnapshotContract != nil {
+		event.SnapshotContract = &newContract
+	} else {
+		event.Contract = &newContract
+	}
+	body, _, err := encode(cfg, event)
+	return body, err
+}
+
+func quoteCreationLinkValue(value string) ([]byte, error) {
+	const limit = 64 << 10
+	if len(value) < 2 || len(value) > limit || value[0] != '{' || !utf8.ValidString(value) {
+		return nil, errInvalidDestination
+	}
+	var compact bytes.Buffer
+	if json.Compact(&compact, []byte(value)) != nil || compact.String() != value {
+		return nil, errInvalidDestination
+	}
+	quoted, err := json.Marshal(value)
+	if err != nil || len(quoted) > limit {
+		return nil, errInvalidDestination
+	}
+	return quoted, nil
 }
 
 func selectedContract(cfg Config, event Event) *canonical.Envelope {
