@@ -144,3 +144,24 @@ catalog outbox format and pending events are unaffected.
 This feature does not infer a Patris order/invoice or synthesize one from
 recent-sales aggregates. Keep WooCommerce and Patris order identities separate;
 Patris order/invoice emission requires its own authoritative source mapping.
+
+### Reserved catalog input (source fixture only)
+
+The fixture preparer uses the ordinary updateout encoder to produce one exact
+input body with the opaque `creation_link_v1` string. Its scope/revision/time
+describe the selected catalog input, not necessarily the earlier capture.
+Only the exact first row hash can be framed. Missing or changed rows are not
+represented as a new creation; a changed present row or ninth required row keeps
+its required bit when there is no corresponding frame item.
+
+The fixture can reserve that frame for the existing fresh active outbox slot.
+The same atomic v4 journal write stores the exact typed status selector once
+and links each included first observation to it. A storage failure returns no
+body; restart or a newer coalesced latest slot keeps the original selector and
+never supplies a second write. The selector hashes the actual encoded body,
+including the sidecar, not the WebSocket wrapper or the status request itself.
+This is a pre-send reservation, **not** a transport receipt. Ordinary receipt
+probes, their limits, and production legacy journals and senders are unchanged.
+Runtime wiring must qualify the private capability, exclusive active attempt,
+anchored typed status and the Woo transaction before it can call this reservation
+and transmit the preserved bytes. A generic status does not authorize replay.

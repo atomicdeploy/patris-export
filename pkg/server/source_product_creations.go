@@ -48,6 +48,9 @@ type sourceProductCreationsState struct {
 	// Null values are silently recorded identities. Non-null values represent
 	// immutable first observations awaiting a future broker handoff.
 	Seen map[string]*sourceProductCreation `json:"seen"`
+	// Reserved wire anchors are stored once per catalog body, not once per
+	// Code. They do not prove a successful send or Woo commit.
+	CatalogAnchors map[string]sourceCreationLinkAnchor `json:"catalog_anchors,omitempty"`
 }
 
 type sourceProductCreation struct {
@@ -57,6 +60,7 @@ type sourceProductCreation struct {
 	ObservedAt      time.Time              `json:"source_observed_at"`
 	Delivery        *sourceLifecycleRecord `json:"lifecycle,omitempty"`
 	Witness         *sourceCreationWitness `json:"capture_witness,omitempty"`
+	CatalogAnchor   string                 `json:"catalog_anchor,omitempty"`
 }
 
 // Store only the parts not already retained on the creation record itself.
@@ -250,12 +254,12 @@ func validSourceProductCreations(state sourceProductCreationsState) bool {
 			if event.EventID != sourceProductCreationID(state.SourceID, state.Dataset, code) || event.ObservedAt.IsZero() ||
 				!validDiscoveryDigest(event.SourceRevision) || !validDiscoveryDigest(event.SnapshotEventID) ||
 				(lifecycle && !event.Delivery.valid(state, code, event)) || (!lifecycle && event.Delivery != nil) ||
-				(creationLink && !event.Witness.valid()) || (!creationLink && event.Witness != nil) {
+				(creationLink && !event.Witness.valid()) || (!creationLink && (event.Witness != nil || event.CatalogAnchor != "")) {
 				return false
 			}
 		}
 	}
-	return true
+	return validSourceCreationLinkAnchors(state)
 }
 
 func validDiscoveryKey(key string) bool {
