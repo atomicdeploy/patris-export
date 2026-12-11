@@ -175,3 +175,22 @@ selector, sender coverage, enrolled namespace, every original item and native
 marker. Legacy generic responses and unavailable or malformed outcomes give no
 authority to repeat a write. Neither read path is installed by the ordinary
 catalog runner; both still need the single owned and qualified runtime binding.
+
+For witness admission, the V4 worker waits for the durable original catalog
+reservation, bound to the exact configured destination. A reservation from
+before destination binding, or a V4 event without original facts, remains held;
+later catalog data cannot fill it in. The first-observation whitelist contains
+only an approved plain title, unit and verified gram weight when available; it
+does not copy any stock, prices, private source row, supplier or Woo claim.
+
+`digitalogic.patris-creation-witness.v1` is the separately pinned pre-write
+packet for the already authenticated and explicitly enrolled receiver. It carries
+the exact thirteen-field witness, original immutable admission wrapper and
+the allowlisted first facts. The typed status member
+`creation_link_witness_status_v1` on the existing receipt route keeps the
+original catalog tuple and both exact raw packet hashes. A native positive
+witness receipt is evidence of custody for the protected floor, never evidence
+of Woo commit, Telegram delivery, or permission to replay. An uncertain V4
+attempt permits only status; a different destination, later row or generic
+status cannot authorize a second write. Source tests and Go-generated fixture
+vectors intentionally do not install the transport or enable this runtime.

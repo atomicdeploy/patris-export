@@ -228,15 +228,19 @@ func (outbox *sourceDeliveryOutbox) captureProductObservationLocked(cfg appconfi
 	if err := journal.observeAt(snapshot, deleted, observedAt, queuedAt); err != nil {
 		return err
 	}
-	if outbox.lifecycleWake != nil && journal.captured > before {
-		// A wake carries no product data and is safe to coalesce. The runner
-		// claims its exact ID/hash from the journal, not from this signal.
-		select {
-		case outbox.lifecycleWake <- struct{}{}:
-		default:
-		}
+	if journal.captured > before {
+		outbox.signalProductLifecycle()
 	}
 	return nil
+}
+
+func (outbox *sourceDeliveryOutbox) signalProductLifecycle() {
+	// The signal carries no business data and can safely coalesce. All work
+	// is rediscovered and authorized from the exact durable journal record.
+	select {
+	case outbox.lifecycleWake <- struct{}{}:
+	default:
+	}
 }
 
 func sourceDeliveryOutboxEntryForEvent(event updateout.Event, transmitted *canonical.Envelope, preparedAt, queuedAt time.Time) (*sourceDeliveryOutboxEntry, error) {

@@ -67,13 +67,19 @@ type sourceProductCreation struct {
 // The original message's exact bytes, scope, snapshot ID and revision do not
 // change and are never regenerated from this witness.
 type sourceCreationWitness struct {
-	GeneratedAt string `json:"generated_at"`
-	RecordHash  string `json:"record_hash"`
+	GeneratedAt     string `json:"generated_at"`
+	RecordHash      string `json:"record_hash"`
+	PublicFactsJSON string `json:"public_facts_json,omitempty"`
 }
 
 func (w *sourceCreationWitness) valid() bool {
 	if w == nil || !validDiscoveryDigest(w.RecordHash) {
 		return false
+	}
+	if w.PublicFactsJSON != "" {
+		if _, ok := decodeSourceCreationPublicFacts(w.PublicFactsJSON); !ok {
+			return false
+		}
 	}
 	_, err := time.Parse(time.RFC3339Nano, w.GeneratedAt)
 	return err == nil
@@ -308,7 +314,7 @@ func (journal *sourceProductCreations) observeAt(snapshot *canonical.Envelope, d
 	}
 	additions := make(map[string]*sourceProductCreation)
 	captured := 0
-	record := func(code, recordHash string, create bool) {
+	record := func(code string, product *canonical.Product) {
 		if _, ok := candidate.Seen[code]; ok {
 			return
 		}
@@ -316,7 +322,7 @@ func (journal *sourceProductCreations) observeAt(snapshot *canonical.Envelope, d
 			return
 		}
 		additions[code] = nil
-		if !seed && create {
+		if !seed && product != nil {
 			captured++
 			creation := &sourceProductCreation{
 				EventID:        sourceProductCreationID(candidate.SourceID, candidate.Dataset, code),
@@ -324,7 +330,10 @@ func (journal *sourceProductCreations) observeAt(snapshot *canonical.Envelope, d
 				ObservedAt: observedAt.UTC(),
 			}
 			if candidate.Schema == sourceProductCreationLinkSchema {
-				creation.Witness = &sourceCreationWitness{GeneratedAt: snapshot.GeneratedAt, RecordHash: recordHash}
+				creation.Witness = &sourceCreationWitness{
+					GeneratedAt: snapshot.GeneratedAt, RecordHash: product.RecordHash,
+					PublicFactsJSON: captureSourceCreationPublicFacts(product),
+				}
 			}
 			additions[code] = creation
 		}
@@ -332,20 +341,20 @@ func (journal *sourceProductCreations) observeAt(snapshot *canonical.Envelope, d
 	// Mark every already-observed protected identity silently. Resolving a
 	// classification or quarantine later is not a new product creation.
 	for _, category := range snapshot.Categories {
-		record(category.CategoryCode, "", false)
+		record(category.CategoryCode, nil)
 	}
 	for _, codes := range [][]string{snapshot.ExcludedCodes, snapshot.QuarantinedCodes} {
 		for _, code := range codes {
-			record(code, "", false)
+			record(code, nil)
 		}
 	}
 	for _, tombstone := range deleted {
 		if tombstone.Deleted {
-			record(tombstone.ProductCode, "", false)
+			record(tombstone.ProductCode, nil)
 		}
 	}
-	for _, product := range snapshot.Products {
-		record(product.ProductCode, product.RecordHash, true)
+	for i := range snapshot.Products {
+		record(snapshot.Products[i].ProductCode, &snapshot.Products[i])
 	}
 	if !seed && len(additions) == 0 {
 		return nil

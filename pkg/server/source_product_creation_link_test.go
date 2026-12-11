@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"testing"
 	"time"
@@ -15,16 +16,16 @@ import (
 func TestCreationLinkWorkerPreservesFirstCaptureAcrossCoalescingAndRestart(t *testing.T) {
 	var calls []sourceLifecycleOperation
 	var items [][]byte
-	binding := &sourceLifecycleBinding{scope: "fixture-wp", creationLink: func(_ context.Context, op sourceLifecycleOperation, raw []byte, item sourceCreationLinkItem) (sourceLifecycleReply, error) {
+	binding := &sourceLifecycleBinding{scope: "fixture-wp", creationLink: func(_ context.Context, op sourceLifecycleOperation, raw []byte, linked sourceCreationLinkAdmission) (sourceLifecycleReply, error) {
 		calls = append(calls, op)
-		encoded, err := json.Marshal(item)
+		encoded, err := json.Marshal(linked)
 		if err != nil {
 			return sourceLifecycleReply{}, err
 		}
 		items = append(items, encoded)
 		// A transport cannot mutate its caller's original bytes by retaining
 		// and editing the typed item supplied to it.
-		item.Event.EventBytes[0] = 0
+		linked.Item.Event.EventBytes[0] = 0
 		if op == lifecycleAdmit {
 			return sourceLifecycleReply{}, errors.New("fixture acknowledgement lost")
 		}
@@ -52,6 +53,16 @@ func TestCreationLinkWorkerPreservesFirstCaptureAcrossCoalescingAndRestart(t *te
 	firstHash := productHash(oldSnapshot)
 	if retained.Witness.RecordHash != firstHash {
 		t.Fatal("first record hash was not retained")
+	}
+	runLifecycleOnce(t, o, false)
+	if _, pending := o.productLifecycleNextCheck(); pending || len(calls) != 0 {
+		t.Fatal("unanchored V4 capture continued or polled the issuer")
+	}
+	prepared := fixtureReserveCreationLink(t, o)
+	select {
+	case <-o.lifecycleWake:
+	default:
+		t.Fatal("persisting the active anchor did not wake the issuer")
 	}
 	for i, products := range [][]canonical.Product{
 		{{ProductCode: "100001987", Name: "unrelated edit"}, {ProductCode: lifecycleFixtureCode}},
@@ -87,10 +98,70 @@ func TestCreationLinkWorkerPreservesFirstCaptureAcrossCoalescingAndRestart(t *te
 		final.Delivery.State != "committed" {
 		t.Fatal("restart did not status-check the exact original event and capture witness")
 	}
-	var item sourceCreationLinkItem
-	if json.Unmarshal(items[0], &item) != nil || item.Event.Schema != lifecycleAdmissionSchema || item.Event.EventSHA256 != lifecycleHash(item.Event.EventBytes) ||
-		item.ProductCode != lifecycleFixtureCode || item.RecordHash != firstHash || item.Capture.SnapshotID != oldSnapshot.EventID {
-		t.Fatal("worker did not pass the typed creation-link item with original event bytes")
+	var linked sourceCreationLinkAdmission
+	if json.Unmarshal(items[0], &linked) != nil || linked.Item.Event.Schema != lifecycleAdmissionSchema || linked.Item.Event.EventSHA256 != lifecycleHash(linked.Item.Event.EventBytes) ||
+		linked.Item.ProductCode != lifecycleFixtureCode || linked.Item.RecordHash != firstHash || linked.Item.Capture.SnapshotID != oldSnapshot.EventID ||
+		linked.Witness.CatalogInputBodySHA256 != prepared.Selector.CatalogInputBodySHA256 || linked.Witness.CatalogEventID != prepared.Selector.EventID ||
+		linked.Witness.CaptureSnapshotID != linked.Item.Capture.SnapshotID || linked.Witness.EventSHA256 != linked.Item.Event.EventSHA256 {
+		t.Fatal("worker did not pass the typed creation-link item with the original anchored capture and bytes")
+	}
+}
+
+func fixtureReserveCreationLink(t *testing.T, o *sourceDeliveryOutbox) preparedCreationLinkCatalog {
+	t.Helper()
+	// Consume the first watcher wake so a later wake proves anchor persistence.
+	select {
+	case <-o.lifecycleWake:
+	default:
+	}
+	o.mu.Lock()
+	baseline := *o.state.Active
+	_, err := o.completeActiveLocked(baseline, sourceDeliveryEntryContract(&baseline).Source)
+	o.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := o.reserveCreationLinkCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return prepared
+}
+
+func TestCreationLinkWorkerNeverReissuesAndIgnoresRetargetedDestination(t *testing.T) {
+	var calls []sourceLifecycleOperation
+	binding := &sourceLifecycleBinding{scope: "fixture-wp", creationLink: func(_ context.Context, op sourceLifecycleOperation, _ []byte, linked sourceCreationLinkAdmission) (sourceLifecycleReply, error) {
+		calls = append(calls, op)
+		if op == lifecycleAdmit {
+			return sourceLifecycleReply{}, errors.New("fixture unknown write outcome")
+		}
+		return sourceLifecycleReply{Status: http.StatusNotFound, VerifiedAbsent: &sourceLifecycleAbsence{
+			Scope: "fixture-wp", EventID: linked.Witness.EventID, EventSHA256: linked.Witness.EventSHA256,
+		}}, nil
+	}}
+	o, at := lifecycleFixture(t, binding)
+	fixtureReserveCreationLink(t, o)
+	original := o.server.Config()
+	retargeted := original
+	retargeted.SendUpdates.URL = "https://different.example.invalid/product-sync"
+	if err := o.server.config.Replace(retargeted); err != nil {
+		t.Fatal(err)
+	}
+	runLifecycleOnce(t, o, false)
+	if _, ok := o.readCreationLinkWitness(binding.scope, "fixture-office", "kala.db", lifecycleFixtureCode, lifecycleFixtureID); ok || len(calls) != 0 {
+		t.Fatal("a retained witness escaped to a different configured destination")
+	}
+	if err := o.server.config.Replace(original); err != nil {
+		t.Fatal(err)
+	}
+	runLifecycleOnce(t, o, true)
+	*at = at.Add(time.Minute)
+	runLifecycleOnce(t, o, true)
+	*at = at.Add(time.Minute)
+	runLifecycleOnce(t, o, false)
+	final := o.productCreations.state.Seen[lifecycleFixtureCode]
+	if len(calls) != 2 || calls[0] != lifecycleAdmit || calls[1] != lifecycleStatus || final.Delivery.State != "held" || final.Delivery.Admissions != 1 {
+		t.Fatal("even a typed absence must not authorize a V4 second write")
 	}
 }
 
@@ -104,7 +175,7 @@ func TestCreationLinkWorkerHoldsLegacyUnwitnessedJournalWithoutRewrite(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	newBinding := &sourceLifecycleBinding{scope: old.scope, creationLink: func(context.Context, sourceLifecycleOperation, []byte, sourceCreationLinkItem) (sourceLifecycleReply, error) {
+	newBinding := &sourceLifecycleBinding{scope: old.scope, creationLink: func(context.Context, sourceLifecycleOperation, []byte, sourceCreationLinkAdmission) (sourceLifecycleReply, error) {
 		return sourceLifecycleReply{}, errors.New("old entries have no capture witness")
 	}}
 	if _, err := newSourceDeliveryOutboxWithLifecycle(o.server, o.path, newBinding); !errors.Is(err, errSourceProductLifecycleScope) {
@@ -114,4 +185,30 @@ func TestCreationLinkWorkerHoldsLegacyUnwitnessedJournalWithoutRewrite(t *testin
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatal("attempted qualification changed the prior journal")
 	}
+}
+
+func TestCreationLinkWorkerDoesNotBackfillOlderV4FirstFacts(t *testing.T) {
+	o, at := fixtureCreationLinkCatalog(t)
+	fixtureReserveCreationLink(t, o)
+	j := o.productCreations
+	// Make a fixture for an older, readable V4 record with no first facts.
+	previous := *j.state.Seen[lifecycleFixtureCode]
+	witness := *previous.Witness
+	witness.PublicFactsJSON = ""
+	previous.Witness = &witness
+	if err := j.replaceLifecycleRecord(lifecycleFixtureCode, &previous); err != nil {
+		t.Fatal(err)
+	}
+	*at = at.Add(time.Second)
+	latest := ackSnapshotAt(t, []canonical.Product{{ProductCode: lifecycleFixtureCode, Name: "later title"}}, j.state.SourceID, *at)
+	if err := o.captureUnchangedProductObservation(o.server.Config(), latest, *at, *at); err != nil {
+		t.Fatal(err)
+	}
+	if _, pending := o.productLifecycleNextCheck(); pending || j.state.Seen[lifecycleFixtureCode].Witness.PublicFactsJSON != "" {
+		t.Fatal("an older first capture was rewritten or scheduled from a later row")
+	}
+	if _, ok := o.readCreationLinkWitness(j.state.LifecycleScope, j.state.SourceID, j.state.Dataset, lifecycleFixtureCode, lifecycleFixtureID); ok {
+		t.Fatal("issuer read admitted a source whose original facts were never retained")
+	}
+	runLifecycleOnce(t, o, false)
 }

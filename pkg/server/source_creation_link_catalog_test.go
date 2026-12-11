@@ -16,7 +16,7 @@ import (
 
 func fixtureCreationLinkCatalog(t *testing.T) (*sourceDeliveryOutbox, *time.Time) {
 	t.Helper()
-	return lifecycleFixture(t, &sourceLifecycleBinding{scope: "fixture-wp", creationLink: func(context.Context, sourceLifecycleOperation, []byte, sourceCreationLinkItem) (sourceLifecycleReply, error) {
+	return lifecycleFixture(t, &sourceLifecycleBinding{scope: "fixture-wp", creationLink: func(context.Context, sourceLifecycleOperation, []byte, sourceCreationLinkAdmission) (sourceLifecycleReply, error) {
 		t.Fatal("an offline catalog preparation invoked a transport")
 		return sourceLifecycleReply{}, nil
 	}})
