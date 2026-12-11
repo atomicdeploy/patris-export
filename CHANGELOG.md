@@ -5,6 +5,12 @@ All notable changes to Patris Export are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Distinguish viewer WebSocket snapshots from product creation in capability discovery. Explicit lifecycle handshakes fail closed until the protected transport is available.
+- Allow an explicitly bound lifecycle runner to wake after journal commit and recover the exact pending reservation on startup, independently of catalog delivery. Ordinary startup remains unbound.
+- Reject non-UTF-8 command WebSocket bodies before JSON wrapping can change their original bytes.
+
 ## [2.0.5] - 2026-10-10
 
 - Support configurable magnitude rounding from exact final IRT totals, including equivalent IRR source amounts and effective per-product rounding provenance.

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 )
@@ -93,7 +94,10 @@ func (c *Client) Catalog(ctx context.Context) (json.RawMessage, error) {
 // Receive transmits the exact original envelope as data.json, not a decoded and
 // re-serialized envelope. It performs no automatic retries or HTTP fallback.
 func (c *Client) Receive(ctx context.Context, envelope []byte) (json.RawMessage, error) {
-	if len(envelope) > MaxEnvelopeBytes || !json.Valid(envelope) {
+	// This command wraps the original body in a JSON string. Marshal replaces
+	// invalid UTF-8 rather than preserving it, even when json.Valid accepts
+	// the input; never send bytes that cannot survive that wrapping intact.
+	if len(envelope) > MaxEnvelopeBytes || !utf8.Valid(envelope) || !json.Valid(envelope) {
 		return nil, &Error{Code: "invalid_envelope"}
 	}
 	return c.call(ctx, receiveCommand, struct {

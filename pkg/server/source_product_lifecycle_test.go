@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -73,6 +74,118 @@ func runLifecycleOnce(t *testing.T, outbox *sourceDeliveryOutbox, wantWork bool)
 	worked, err := outbox.processProductLifecycleOnce(context.Background())
 	if err != nil || worked != wantWork {
 		t.Fatalf("lifecycle work=%v, error=%v; want work=%v", worked, err, wantWork)
+	}
+}
+
+func TestSourceProductLifecycleWorkerWakesOnlyForDurableNewCodes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "outbox.json")
+	s, _, cfg := sourceDeliveryOutboxTestServer(t, path)
+	cfg.SendUpdates.CaptureProductCreations = true
+	cfg.Canonical.SourceID = "fixture-office"
+	if err := s.config.Replace(cfg); err != nil {
+		t.Fatal(err)
+	}
+	called := make(chan sourceLifecycleRequest, 4)
+	binding := &sourceLifecycleBinding{scope: "fixture-wp"}
+	binding.exchange = func(ctx context.Context, op sourceLifecycleOperation, raw []byte) (sourceLifecycleReply, error) {
+		var request sourceLifecycleRequest
+		if op != lifecycleAdmit || json.Unmarshal(raw, &request) != nil {
+			return sourceLifecycleReply{}, errors.New("unexpected fixture operation")
+		}
+		retained, err := openSourceProductCreationsWithLifecycle(path+".product-creations.json", binding)
+		if err != nil {
+			return sourceLifecycleReply{}, err
+		}
+		record := retained.state.Seen[lifecycleFixtureCode]
+		if record == nil || record.Delivery == nil || record.Delivery.State != "probing" || !bytes.Equal(record.Delivery.EventBytes, request.EventBytes) {
+			return sourceLifecycleReply{}, errors.New("send preceded the exact durable probing reservation")
+		}
+		called <- request
+		return fixtureLifecycleReceipt(t, op, raw, "not_required"), nil
+	}
+	o, err := newSourceDeliveryOutboxWithLifecycle(s, path, binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	observe := func(products ...canonical.Product) {
+		t.Helper()
+		snapshot := ackSnapshotAt(t, products, cfg.Canonical.SourceID, now)
+		if err := o.captureUnchangedProductObservation(cfg, snapshot, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := canonical.Product{ProductCode: "100001987"}
+	created := canonical.Product{ProductCode: lifecycleFixtureCode}
+	observe(old)
+	if len(o.lifecycleWake) != 0 {
+		t.Fatal("silent baseline generated a lifecycle wake")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var workers sync.WaitGroup
+	o.start(ctx, &workers)
+	t.Cleanup(func() { cancel(); workers.Wait() })
+	observe(old, created)
+	select {
+	case req := <-called:
+		if req.EventID != lifecycleFixtureID || req.EventSHA256 != lifecycleHash(req.EventBytes) {
+			t.Fatalf("unexpected exact request identity: %s %s", req.EventID, req.EventSHA256)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("durable capture did not wake the bound lifecycle runner")
+	}
+	created.Name = "ordinary edit"
+	observe(old, created)
+	observe(old)
+	observe(old, created)
+	cancel()
+	workers.Wait()
+	if len(called) != 0 || o.productCreations.captured != 1 || o.state.Active != nil || o.state.Latest != nil {
+		t.Fatal("ordinary update/removal/reappearance changed lifecycle or catalog custody")
+	}
+}
+
+func TestSourceProductLifecycleWorkerRecoversUncertainReservationOnStart(t *testing.T) {
+	const scope = "fixture-wp"
+	first := &sourceLifecycleBinding{scope: scope, exchange: func(context.Context, sourceLifecycleOperation, []byte) (sourceLifecycleReply, error) {
+		return sourceLifecycleReply{}, errors.New("fixture response lost")
+	}}
+	o, now := lifecycleFixture(t, first)
+	runLifecycleOnce(t, o, true)
+	record := o.productCreations.state.Seen[lifecycleFixtureCode]
+	if record.Delivery.State != "probing" || record.Delivery.Admissions != 1 {
+		t.Fatal("fixture did not leave an uncertain reservation")
+	}
+	call := make(chan sourceLifecycleOperation, 2)
+	second := &sourceLifecycleBinding{scope: scope, exchange: func(ctx context.Context, op sourceLifecycleOperation, raw []byte) (sourceLifecycleReply, error) {
+		var request sourceLifecycleRequest
+		if json.Unmarshal(raw, &request) != nil || request.EventID != record.EventID || request.EventSHA256 != record.Delivery.EventSHA256 || len(request.EventBytes) != 0 {
+			return sourceLifecycleReply{}, errors.New("startup issued a non-status request or changed the identity")
+		}
+		call <- op
+		return fixtureLifecycleReceipt(t, op, raw, "not_required"), nil
+	}}
+	reopened, err := newSourceDeliveryOutboxWithLifecycle(o.server, o.path, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened.now = func() time.Time { return now.Add(time.Hour) }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); reopened.runProductLifecycle(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	select {
+	case op := <-call:
+		if op != lifecycleStatus {
+			t.Fatalf("startup replayed uncertain admission: %s", op)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("startup did not check the durable uncertain reservation without a new observation")
+	}
+	cancel()
+	<-done
+	if len(call) != 0 || reopened.productCreations.state.Seen[lifecycleFixtureCode].Delivery.State != "committed" {
+		t.Fatal("worker did not retain the exact status receipt")
 	}
 }
 
