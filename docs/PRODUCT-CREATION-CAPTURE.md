@@ -100,6 +100,19 @@ watcher observation is stored separately. Without authoritative Woo mapping,
 `product_id` and `public_url` are null. A retry or Woo mapping must not rewrite
 the frozen event to add either field or change its notification channel list.
 
+A binding explicitly implementing the protected creation-link handoff uses a
+separate `v4` journal, retaining the exact capture snapshot generation string
+and original product `record_hash` in the same commit as the creation event.
+The worker passes the closed per-row `creation_link_v1` item to that binding
+on both admit and status, without rebuilding the original lifecycle bytes.
+A coalesced catalog may have a different revision; an edited row may have a
+different hash. Neither can replace the original witness. Existing journals
+without the witness are held as-is if opened with this binding; rollback must
+not replace or downgrade the journal. Ordinary startup is still unbound.
+The per-row item is not proof of the first **transmitted** catalog body or
+receiver commit. The protected adapter still needs to pin that body's exact
+hash, coverage and independent typed receipt before enabling a live effect.
+
 The source step accepts only an exact HTTP 202 admission receipt or an exact
 HTTP 200 status receipt for the original ID and byte hash. A timeout, generic
 success, invalid response, or failed receipt write leaves a status probe due;

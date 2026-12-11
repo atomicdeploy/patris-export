@@ -31,9 +31,10 @@ const (
 // sourceLifecycleBinding is supplied only by the existing authorized WP
 // transport. No broker URL, credential, or provider destination exists here.
 type sourceLifecycleBinding struct {
-	scope    string
-	channels []string
-	exchange func(context.Context, sourceLifecycleOperation, []byte) (sourceLifecycleReply, error)
+	scope        string
+	channels     []string
+	exchange     func(context.Context, sourceLifecycleOperation, []byte) (sourceLifecycleReply, error)
+	creationLink func(context.Context, sourceLifecycleOperation, []byte, sourceCreationLinkItem) (sourceLifecycleReply, error)
 }
 
 type sourceLifecycleOperation string
@@ -63,7 +64,18 @@ func (proof *sourceLifecycleAbsence) matches(scope string, record *sourceProduct
 }
 
 func (binding *sourceLifecycleBinding) valid() bool {
-	return validLifecycleText(binding.scope) && binding.exchange != nil && validLifecycleChannels(binding.channels)
+	hasOneExchange := (binding.exchange != nil) != (binding.creationLink != nil)
+	return hasOneExchange && validLifecycleText(binding.scope) && validLifecycleChannels(binding.channels)
+}
+
+func (binding *sourceLifecycleBinding) journalSchema() string {
+	if binding == nil {
+		return sourceProductCreationsSchema
+	}
+	if binding.creationLink != nil {
+		return sourceProductCreationLinkSchema
+	}
+	return sourceProductLifecycleSchema
 }
 
 func validLifecycleText(value string) bool {
@@ -189,13 +201,44 @@ type sourceLifecycleRequest struct {
 	EventBytes []byte `json:"event_base64,omitempty"`
 }
 
-func lifecycleRequest(record *sourceProductCreation, operation sourceLifecycleOperation) []byte {
+func lifecycleRequestValue(record *sourceProductCreation, operation sourceLifecycleOperation) sourceLifecycleRequest {
 	request := sourceLifecycleRequest{Schema: lifecycleStatusSchema, EventID: record.EventID, EventSHA256: record.Delivery.EventSHA256}
 	if operation == lifecycleAdmit {
 		request.Schema, request.EventBytes = lifecycleAdmissionSchema, record.Delivery.EventBytes
 	}
-	encoded, _ := json.Marshal(request)
+	return request
+}
+
+func lifecycleRequest(record *sourceProductCreation, operation sourceLifecycleOperation) []byte {
+	encoded, _ := json.Marshal(lifecycleRequestValue(record, operation))
 	return encoded
+}
+
+// The closed per-row item in the existing creation_link_v1 carrier. The
+// configured private adapter still owns selection and durable binding of the
+// actual first transmitted catalog body/coverage plus the typed Woo receipt.
+// This item alone proves neither receipt nor admission to the broker.
+type sourceCreationLinkItem struct {
+	Event   sourceLifecycleRequest `json:"event"`
+	Capture struct {
+		SnapshotID     string `json:"snapshot_id"`
+		SourceRevision string `json:"source_revision"`
+		GeneratedAt    string `json:"generated_at"`
+	} `json:"capture"`
+	ProductCode string `json:"product_code"`
+	RecordHash  string `json:"record_hash"`
+}
+
+func sourceCreationLinkForRecord(code string, record *sourceProductCreation) sourceCreationLinkItem {
+	item := sourceCreationLinkItem{
+		Event:       lifecycleRequestValue(record, lifecycleAdmit),
+		ProductCode: code, RecordHash: record.Witness.RecordHash,
+	}
+	item.Event.EventBytes = bytes.Clone(item.Event.EventBytes)
+	item.Capture.SnapshotID = record.SnapshotEventID
+	item.Capture.SourceRevision = record.SourceRevision
+	item.Capture.GeneratedAt = record.Witness.GeneratedAt
+	return item
 }
 
 func lifecycleNotificationValid(notification string, hasChannels bool, operation sourceLifecycleOperation) bool {
@@ -379,7 +422,14 @@ func (outbox *sourceDeliveryOutbox) processProductLifecycleOnce(ctx context.Cont
 	outbox.mu.Unlock()
 
 	bounded, cancel := context.WithTimeout(ctx, lifecycleExchangeTimeout)
-	reply, exchangeErr := journal.lifecycle.exchange(bounded, operation, lifecycleRequest(&record, operation))
+	request := lifecycleRequest(&record, operation)
+	var reply sourceLifecycleReply
+	var exchangeErr error
+	if journal.lifecycle.creationLink != nil {
+		reply, exchangeErr = journal.lifecycle.creationLink(bounded, operation, request, sourceCreationLinkForRecord(code, &record))
+	} else {
+		reply, exchangeErr = journal.lifecycle.exchange(bounded, operation, request)
+	}
 	cancel()
 
 	outbox.mu.Lock()
