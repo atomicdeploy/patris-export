@@ -53,6 +53,9 @@ type sourceProductCreationsState struct {
 	CatalogAnchors map[string]sourceCreationLinkAnchor `json:"catalog_anchors,omitempty"`
 	NativeHead     *sourceNativeCatalogHead            `json:"native_head,omitempty"`
 	Stream         *sourceCreationStreamState          `json:"lifecycle_stream,omitempty"`
+	// First native-proof input from which the local-only Patris projection
+	// was qualified. This is not a new receiver receipt or a Woo marker.
+	LocalPatrisInput *sourceDeliveryContractIdentity `json:"local_patris_input,omitempty"`
 }
 
 type sourceProductCreation struct {
@@ -281,6 +284,11 @@ func validSourceProductCreations(state sourceProductCreationsState) bool {
 	if state.NativeHead != nil && (!creationLink || state.NativeHead.Input.Source.ID != state.SourceID || state.NativeHead.Input.Source.Dataset != state.Dataset || !state.NativeHead.valid()) {
 		return false
 	}
+	if proof := state.LocalPatrisInput; proof != nil {
+		if _, ok := continuationTime(*proof); !ok || !creationLink || state.Stream == nil || proof.Source.ID != state.SourceID || proof.Source.Dataset != state.Dataset {
+			return false
+		}
+	}
 	for code, event := range state.Seen {
 		if !validDiscoveryKey(code) {
 			return false
@@ -335,6 +343,10 @@ func (journal *sourceProductCreations) observeAt(snapshot *canonical.Envelope, d
 }
 
 func (journal *sourceProductCreations) observeWithNativeHead(snapshot *canonical.Envelope, deleted []canonical.Tombstone, observedAt, committedAt time.Time, initialHead *sourceNativeCatalogHead) error {
+	return journal.observeWithInputProof(snapshot, deleted, observedAt, committedAt, initialHead, nil)
+}
+
+func (journal *sourceProductCreations) observeWithInputProof(snapshot *canonical.Envelope, deleted []canonical.Tombstone, observedAt, committedAt time.Time, initialHead *sourceNativeCatalogHead, localProof *sourceDeliveryContractIdentity) error {
 	seed := journal.state.Seen == nil
 	candidate := journal.state
 	if seed {
@@ -410,6 +422,9 @@ func (journal *sourceProductCreations) observeWithNativeHead(snapshot *canonical
 	}
 	if !seed && len(additions) == 0 {
 		return nil
+	}
+	if captured != 0 && candidate.LocalPatrisInput == nil && localProof != nil {
+		candidate.LocalPatrisInput = localProof
 	}
 	var stream *sourceCreationStreamState
 	if candidate.Stream != nil && captured != 0 {

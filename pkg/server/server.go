@@ -476,6 +476,10 @@ func (s *Server) rawRecordResultContext(ctx context.Context) (recordpipe.Result,
 }
 
 func (s *Server) recordResultContext(ctx context.Context, options recordpipe.Options) (recordpipe.Result, error) {
+	return s.recordResultWithObservation(ctx, options, time.Time{})
+}
+
+func (s *Server) recordResultWithObservation(ctx context.Context, options recordpipe.Options, observed time.Time) (recordpipe.Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -507,6 +511,13 @@ func (s *Server) recordResultContext(ctx context.Context, options recordpipe.Opt
 	}
 	if err := ctx.Err(); err != nil {
 		return recordpipe.Result{}, err
+	}
+	// This hook is only reachable by the filesystem watcher. The strict
+	// catalog build still has to resolve the actual remote pricing owner.
+	if !observed.IsZero() {
+		if err := s.captureLocalPatrisCreation(ctx, options, records, dbPath, observed); err != nil {
+			return recordpipe.Result{}, err
+		}
 	}
 	refreshInputPhase(ctx, "canonical_build")
 	result, err := recordpipe.BuildContext(ctx, records, dbPath, options)
@@ -2603,7 +2614,11 @@ func (s *Server) broadcastUpdateContext(ctx context.Context, observedAt ...time.
 	log.Printf("📡 Broadcasting update to %d clients", clientCount)
 
 	// Get current records
-	result, err := s.RecordResultContext(ctx)
+	captureObserved := time.Time{}
+	if sourceEvent {
+		captureObserved = observed
+	}
+	result, err := s.recordResultWithObservation(ctx, s.recordOptions(), captureObserved)
 	if err != nil {
 		s.recordPreDispatchFailure("update", "source_prepare", preparedAt, err)
 		log.Printf("Failed to read records: %v", err)
@@ -2734,7 +2749,12 @@ func (s *Server) dispatchInitialUpdate(ctx context.Context, observedAt ...time.T
 }
 
 func (s *Server) dispatchSourceSnapshot(ctx context.Context, preparedAt time.Time, failureStage string, observedAt ...time.Time) error {
-	viewerResult, err := s.RecordResultContext(ctx)
+	observed := sourceObservationTime(preparedAt, observedAt)
+	captureObserved := time.Time{}
+	if len(observedAt) != 0 && !observedAt[0].IsZero() {
+		captureObserved = observed
+	}
+	viewerResult, err := s.recordResultWithObservation(ctx, s.recordOptions(), captureObserved)
 	if err != nil {
 		s.recordPreDispatchFailure("initial", failureStage, preparedAt, err)
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -2751,7 +2771,7 @@ func (s *Server) dispatchSourceSnapshot(ctx context.Context, preparedAt time.Tim
 			return err
 		}
 	}
-	event := sourceSnapshotEvent(deliveryResult, browserSafeURL(s.currentDBPath()), sourceObservationTime(preparedAt, observedAt))
+	event := sourceSnapshotEvent(deliveryResult, browserSafeURL(s.currentDBPath()), observed)
 	if err := s.dispatchUpdateObservation(event, preparedAt, len(observedAt) != 0 && !observedAt[0].IsZero()); err != nil {
 		return err
 	}
