@@ -35,7 +35,7 @@ func testClient(t *testing.T, handler http.HandlerFunc) (*Client, *httptest.Serv
 
 func TestConnectionReuseExactEnvelopeAndAuthentication(t *testing.T) {
 	var connections atomic.Int32
-	envelope := "{\n  \"event_id\": \"exact<>&\", \"price\": 1.00\n}"
+	envelope := "{\n  \"event_id\": \"exact<>&\", \"price\": 1.00,\n  \"creation_link_v1\": \"{\\\"Code\\\":\\\"۰۰۱<&>\\\"}\"\n}"
 	client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test-token" || r.Header.Get("X-Patris-Product-Sync-Secret") != "test-secret" || r.Header.Get("X-Patris-Source-ID") != "source" || r.Header.Get("X-Patris-Source-Dataset") != "kala" {
 			t.Error("authentication/source headers missing")
@@ -72,6 +72,24 @@ func TestConnectionReuseExactEnvelopeAndAuthentication(t *testing.T) {
 	}
 	if connections.Load() != 1 {
 		t.Fatalf("connections=%d", connections.Load())
+	}
+}
+
+func TestReceiveRejectsLossyUTF8BeforeCommandConnection(t *testing.T) {
+	var requests atomic.Int32
+	client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		http.Error(w, "unexpected connection", http.StatusBadRequest)
+	})
+	envelope := append([]byte(`{"creation_link_v1":"`), 0xff)
+	envelope = append(envelope, []byte(`"}`)...)
+	if !json.Valid(envelope) {
+		t.Fatal("fixture must exercise the UTF-8 check independently of JSON syntax")
+	}
+	_, err := client.Receive(context.Background(), envelope)
+	var safe *Error
+	if !errors.As(err, &safe) || safe.Code != "invalid_envelope" || safe.OutcomeUnknown || requests.Load() != 0 {
+		t.Fatalf("lossy input was not rejected before transport: err=%v requests=%d", err, requests.Load())
 	}
 }
 

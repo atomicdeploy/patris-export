@@ -273,9 +273,63 @@ func verifyLifecycleReceipt(record *sourceProductCreation, operation sourceLifec
 	return notification, lifecycleNotificationValid(notification, len(event.Channels) != 0, operation)
 }
 
-// processProductLifecycleOnce is deliberately not called by the running
-// catalog worker. The private WP owner must supply and review the binding
-// before scheduling it. Tests supply a purely in-process binding.
+// runProductLifecycle is scheduled only for an explicitly provided protected
+// transport. It recovers from journal state before waiting for a wake and never
+// delays catalog delivery while awaiting an admission or status exchange.
+func (outbox *sourceDeliveryOutbox) runProductLifecycle(ctx context.Context) {
+	for ctx.Err() == nil {
+		worked, err := outbox.processProductLifecycleOnce(ctx)
+		if worked && err == nil {
+			continue
+		}
+		delay, pending := outbox.productLifecycleNextCheck()
+		if err != nil {
+			// A failed journal write is not a replay permit. Wait before
+			// retrying the persistent state transition, not the network effect.
+			delay, pending = outbox.retryDelay(1), true
+		}
+		var timer *time.Timer
+		var retry <-chan time.Time
+		if pending {
+			timer = time.NewTimer(max(delay, time.Millisecond))
+			retry = timer.C
+		}
+		select {
+		case <-ctx.Done():
+		case <-outbox.lifecycleWake:
+		case <-retry:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+	}
+}
+
+func (outbox *sourceDeliveryOutbox) productLifecycleNextCheck() (time.Duration, bool) {
+	outbox.mu.Lock()
+	defer outbox.mu.Unlock()
+	if outbox.productCreations == nil || outbox.productCreations.lifecycle == nil {
+		return 0, false
+	}
+	var soonest time.Time
+	pending := false
+	for _, record := range outbox.productCreations.state.Seen {
+		if !productLifecycleWorkPending(record) {
+			continue
+		}
+		if !pending || record.Delivery.NextAt.Before(soonest) {
+			soonest, pending = record.Delivery.NextAt, true
+		}
+	}
+	return soonest.Sub(outbox.now()), pending
+}
+
+func productLifecycleWorkPending(record *sourceProductCreation) bool {
+	return record != nil && record.Delivery != nil && (record.Delivery.State == "pending" || record.Delivery.State == "probing")
+}
+
+// The durable reservation and receipt state belong to the existing journal;
+// viewer frames, WebSocket reconnects and wake delivery cannot advance them.
 func (outbox *sourceDeliveryOutbox) processProductLifecycleOnce(ctx context.Context) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -289,7 +343,7 @@ func (outbox *sourceDeliveryOutbox) processProductLifecycleOnce(ctx context.Cont
 	now := outbox.now().UTC()
 	var code string
 	for key, record := range journal.state.Seen {
-		if record == nil || record.Delivery.NextAt.After(now) || (record.Delivery.State != "pending" && record.Delivery.State != "probing") {
+		if !productLifecycleWorkPending(record) || record.Delivery.NextAt.After(now) {
 			continue
 		}
 		if code == "" || key < code {

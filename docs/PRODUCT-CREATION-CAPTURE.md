@@ -75,11 +75,24 @@ do not create a second WooCommerce product from this journal or publish a shell.
 
 ## Lifecycle handoff (source and fixtures only)
 
+The legacy `/ws` `initial` and `update` frames are viewer snapshots/diffs, not
+creation signals. A client asking for the reserved `patris.lifecycle`
+subprotocol is rejected before receiving any viewer data. Connectors must
+require a positive, authenticated creation capability; absence or rejection
+must not fall back to `added`. A future WebSocket wake is not admission or
+acknowledgement; the consumer must use the existing journal and exactly bound
+receipts for durable delivery and recovery.
+
 Ordinary startup still uses capture-only `v2`, and no config setting installs a
 lifecycle transport. The reserved WordPress Events adapter owns authentication,
-signing, recipient capabilities, and scheduling. There is no Patris broker URL,
-new credential, direct provider call, or added server route. In the source
-fixtures, an explicitly bound receiver scope enables a `v3` journal. `v3` stores
+signing, recipient capabilities, and transport admission. There is no Patris
+broker URL, new credential, direct provider call, or added server route. An
+explicitly bound receiver scope enables a `v3` journal in source fixtures. The
+bound runner scans that journal on startup and wakes after new entries are
+durably written. Both `NextAt` and the exact operation reservation live in the
+journal; coalesced or lost wakes, viewer reconnects and an empty catalog queue
+are not delivery state. Unbound and capture-only setups do not start a runner.
+`v3` stores
 the exact UTF-8 event bytes (as base64) and their SHA-256 in the **same atomic
 write** as the newly seen Code. The `occurred_at` value is the local journal
 commit timestamp, not an asserted native database creation time; the original
@@ -98,6 +111,15 @@ limits each event to three admission attempts and six status probes, backs off
 between attempts, and holds conflicts or exhausted events. Each call receives a
 five-second context deadline. `committed` records broker admission only; it is not
 proof of Woo materialization, a Codex wake, or provider delivery.
+
+When WordPress command WebSocket is configured for product-sync, it is a
+separate authenticated transport, not this viewer `/ws`. Its `data.json`
+string carries the exact original UTF-8 body, including any independently
+qualified opaque creation-link field. Inputs that would be replaced while
+encoding the string are rejected before transport. Any future route binding
+must qualify both HTTPS and this command path against the same consumed-body
+hash and typed, scoped receipt; a legacy successful catalog result does not
+authorize lifecycle admission.
 
 There is no automatic conversion from a `v1` or `v2` capture journal to `v3`,
 rebaselining, or rebinding to a new receiver scope. Keep existing files for

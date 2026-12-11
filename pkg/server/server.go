@@ -1808,10 +1808,12 @@ func (s *Server) appMetadata() map[string]interface{} {
 		"version":   s.version,
 		"resources": web.Resources(),
 		"capabilities": map[string]interface{}{
-			"records":       true,
-			"products":      products,
-			"categories":    products,
-			"record_hashes": s.Config().Canonical.HashesEnabled(),
+			"records":                    true,
+			"products":                   products,
+			"categories":                 products,
+			"record_hashes":              s.Config().Canonical.HashesEnabled(),
+			"websocket_viewer":           true,
+			"websocket_product_creation": false,
 		},
 		"config_path": "",
 	}
@@ -2376,8 +2378,32 @@ func (s *Server) handleFavicon(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, "favicon.ico", time.Time{}, bytes.NewReader(web.FaviconICO))
 }
 
+// Reserved for the protected lifecycle transport. Do not select this protocol
+// until it can be authenticated and served without viewer snapshots or commands.
+const productLifecycleWebSocketProtocol = "patris.lifecycle"
+
+func requestsProductLifecycleWebSocket(r *http.Request) bool {
+	for _, line := range r.Header.Values("Sec-WebSocket-Protocol") {
+		for protocol := range strings.SplitSeq(line, ",") {
+			if strings.TrimSpace(protocol) == productLifecycleWebSocketProtocol {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // handleWebSocket handles WebSocket connections.
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	if requestsProductLifecycleWebSocket(r) {
+		// Viewer initial.added can contain the whole catalog. Reject before
+		// upgrade: a lifecycle client did not request that projection.
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "product_creation_stream_unavailable",
+		})
+		return
+	}
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("Failed to upgrade to WebSocket: %v", err)

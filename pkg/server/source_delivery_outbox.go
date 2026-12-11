@@ -74,6 +74,7 @@ type sourceDeliveryOutbox struct {
 	deliver                 func(appconfig.Config, updateout.Event, time.Time, time.Time) (updateout.DeliveryResult, string, error)
 	probe                   func(context.Context, appconfig.Config, *canonical.Envelope) (sourceDeliveryReceiptProbe, error)
 	productCreations        *sourceProductCreations
+	lifecycleWake           chan struct{}
 	lifecycleInFlight       bool
 }
 
@@ -110,6 +111,9 @@ func newSourceDeliveryOutboxWithLifecycle(server *Server, path string, binding *
 		outbox.productCreations, err = openSourceProductCreationsWithLifecycle(path+".product-creations.json", binding)
 		if err != nil {
 			return nil, err
+		}
+		if binding != nil {
+			outbox.lifecycleWake = make(chan struct{}, 1)
 		}
 	}
 	if err := outbox.migrateTransmittedContracts(cfg); err != nil {
@@ -219,7 +223,20 @@ func (outbox *sourceDeliveryOutbox) captureProductObservationLocked(cfg appconfi
 	if outbox.productCreations == nil || snapshot.Source.ID != cfg.Canonical.SourceID {
 		return errSourceProductCreations
 	}
-	return outbox.productCreations.observeAt(snapshot, deleted, observedAt, queuedAt)
+	journal := outbox.productCreations
+	before := journal.captured
+	if err := journal.observeAt(snapshot, deleted, observedAt, queuedAt); err != nil {
+		return err
+	}
+	if outbox.lifecycleWake != nil && journal.captured > before {
+		// A wake carries no product data and is safe to coalesce. The runner
+		// claims its exact ID/hash from the journal, not from this signal.
+		select {
+		case outbox.lifecycleWake <- struct{}{}:
+		default:
+		}
+	}
+	return nil
 }
 
 func sourceDeliveryOutboxEntryForEvent(event updateout.Event, transmitted *canonical.Envelope, preparedAt, queuedAt time.Time) (*sourceDeliveryOutboxEntry, error) {
@@ -397,6 +414,13 @@ func (outbox *sourceDeliveryOutbox) start(ctx context.Context, group *sync.WaitG
 		defer group.Done()
 		outbox.run(ctx)
 	}()
+	if outbox.lifecycleWake != nil {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			outbox.runProductLifecycle(ctx)
+		}()
+	}
 	outbox.mu.Lock()
 	pending := outbox.state.Active != nil
 	outbox.mu.Unlock()
