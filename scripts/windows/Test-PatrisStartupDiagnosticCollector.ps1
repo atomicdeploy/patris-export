@@ -9,7 +9,7 @@ $scratch = Join-Path $ownerTemp "patris-startup-collector-fixture-$id"
 [void][IO.Directory]::CreateDirectory($scratch)
 $config = Join-Path $scratch 'config.json'
 $input = Join-Path $scratch 'fixture.json'
-[IO.File]::WriteAllText($config,'{}')
+[IO.File]::WriteAllText($config,'{"server":{"http":false,"watch":false,"ipc":{"enabled":false}},"send_updates":{"enabled":false}}')
 [IO.File]::WriteAllText($input,'[]')
 $private = 'fixture-toxic-argv-never-persist'
 $cases = @(
@@ -41,13 +41,42 @@ try {
         try {
             $stdout = $child.StandardOutput.ReadToEndAsync()
             $stderr = $child.StandardError.ReadToEndAsync()
-            if (!$child.WaitForExit(15000)) { throw ('Owned launcher timed out: ' + $case.Name) }
+            if (!$child.WaitForExit(45000)) {
+                # Hosted Windows may cold-compile the collector. Keep the
+                # timeout hard and report only closed state, never streams.
+                $stateLabel = 'none'
+                if (Test-Path -LiteralPath $state -PathType Leaf) {
+                    try {
+                        $snapshot = Get-Content -LiteralPath $state -Raw | ConvertFrom-Json
+                        if ($snapshot.status -in @('launching','running')) { $stateLabel = $snapshot.status }
+                    } catch { $stateLabel = 'unreadable' }
+                }
+                $retained = @(Get-ChildItem -LiteralPath $scratch -Filter ($case.Name + '.json.startup-*.jsonl'))
+                $typedCount = if ($retained.Count -eq 1) { @(Get-Content -LiteralPath $retained[0].FullName).Count } else { 0 }
+                throw ('Owned launcher timed out: case={0}; state={1}; receipts={2}; typedLines={3}' -f
+                    $case.Name,$stateLabel,$retained.Count,$typedCount)
+            }
             if ($child.ExitCode -ne 1) { throw ('Expected intentional startup exit 1: ' + $case.Name) }
             # Never include either stream in an assertion or fixture receipt.
+            if (![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout,$stderr),2000)) {
+                throw ('Fixture launcher streams did not close: ' + $case.Name)
+            }
             $null = $stdout.GetAwaiter().GetResult()
             $null = $stderr.GetAwaiter().GetResult()
         } finally {
-            if (!$child.HasExited) { $child.Kill(); $null = $child.WaitForExit(6000) }
+            if (!$child.HasExited) {
+                $owned = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($child.Id)" -ErrorAction SilentlyContinue |
+                    Where-Object { $_.ExecutablePath -ieq $executablePath })
+                foreach ($entry in $owned) {
+                    $candidate = Get-Process -Id $entry.ProcessId -ErrorAction SilentlyContinue
+                    if ($candidate -and $candidate.Path -ieq $executablePath -and
+                        $candidate.StartTime.ToUniversalTime().Ticks -eq $entry.CreationDate.ToUniversalTime().Ticks) {
+                        $candidate.Kill()
+                        $null = $candidate.WaitForExit(6000)
+                    }
+                }
+                if (!$child.HasExited) { $child.Kill(); $null = $child.WaitForExit(6000) }
+            }
             $child.Dispose()
         }
         $receipts = @(Get-ChildItem -LiteralPath $scratch -Filter ($case.Name + '.json.startup-*.jsonl'))
