@@ -103,7 +103,7 @@ the frozen event to add either field or change its notification channel list.
 A binding explicitly implementing the protected creation-link handoff uses a
 separate `v4` journal, retaining the exact capture snapshot generation string
 and original product `record_hash` in the same commit as the creation event.
-The worker passes the closed per-row `creation_link_v1` item to that binding
+The worker passes the closed per-row `creation_link` item to that binding
 on both admit and status, without rebuilding the original lifecycle bytes.
 A coalesced catalog may have a different revision; an edited row may have a
 different hash. Neither can replace the original witness. Existing journals
@@ -149,7 +149,7 @@ Patris order/invoice emission requires its own authoritative source mapping.
 ### Reserved catalog input
 
 The preparer uses the ordinary updateout encoder to produce one exact
-input body with the opaque `creation_link_v1` string. Its scope/revision/time
+input body with the opaque `creation_link` string. Its scope/revision/time
 describe the selected catalog input, not necessarily the earlier capture.
 Only the exact first row hash can be framed. Missing or changed rows are not
 represented as a new creation; a changed present row or ninth required row keeps
@@ -177,6 +177,14 @@ marker. Legacy generic responses and unavailable or malformed outcomes give no
 authority to repeat a write. Both reads are made by the existing catalog
 runner only when the protected runtime is explicitly bound.
 
+The current catalog and receipt members are `creation_link` and
+`creation_link_receipt`. A previously reserved legacy selector can use only
+its byte-exact historical status readback and matching historical receipt
+member; it cannot start a new witness or catalog write. A pending
+continuation part with a historical body hash is not reminted. Mixed old and
+current aliases are ambiguous and rejected. Opaque frame schema identifiers,
+hash domains, and original event bytes did not change.
+
 For witness admission, the V4 worker waits for the durable original catalog
 reservation, bound to the exact configured destination. A reservation from
 before destination binding, or a V4 event without original facts, remains held;
@@ -185,10 +193,11 @@ only an approved plain title, unit and verified gram weight when available; it
 does not copy any stock, prices, private source row, supplier or Woo claim.
 
 `digitalogic.patris-creation-witness.v1` is the separately pinned pre-write
-packet for the already authenticated and explicitly enrolled receiver. It carries
+packet for the already authenticated and explicitly enrolled receiver. Its
+`creation_link_witness` member carries
 the exact thirteen-field witness, original immutable admission wrapper and
 the allowlisted first facts. The typed status member
-`creation_link_witness_status_v1` on the existing receipt route keeps the
+`creation_link_witness_status` on the existing receipt route keeps the
 original catalog tuple and both exact raw packet hashes. A native positive
 witness receipt is evidence of custody for the protected floor, never evidence
 of Woo commit, Telegram delivery, or permission to replay. An uncertain V4

@@ -51,8 +51,20 @@ type creationLinkCatalogWrapper struct {
 // a receipt request, a normalized contract, or the outer WS envelope.
 type creationLinkCatalogSelector struct {
 	sourceDeliveryReceiptRequest
-	CreationLinkV1         string `json:"creation_link_v1"`
+	CreationLink           string `json:"creation_link,omitempty"`
+	LegacyCreationLink     string `json:"creation_link_v1,omitempty"`
 	CatalogInputBodySHA256 string `json:"catalog_input_body_sha256"`
+}
+
+func (selector creationLinkCatalogSelector) opaque() string {
+	if selector.LegacyCreationLink != "" {
+		return selector.LegacyCreationLink
+	}
+	return selector.CreationLink
+}
+
+func (selector creationLinkCatalogSelector) legacy() bool {
+	return selector.LegacyCreationLink != ""
 }
 
 type preparedCreationLinkCatalog struct {
@@ -136,7 +148,7 @@ func prepareCreationLinkCatalog(cfg updateout.Config, event updateout.Event, jou
 						// identity. The encoded catalog body keeps extensions.
 						Source: canonical.Source{ID: input.Source.ID, Dataset: input.Source.Dataset, Revision: input.Source.Revision},
 					},
-					CreationLinkV1: string(wrapper), CatalogInputBodySHA256: "sha256:" + lifecycleHash(body),
+					CreationLink: string(wrapper), CatalogInputBodySHA256: "sha256:" + lifecycleHash(body),
 				},
 				SenderCoverageSHA256: "sha256:" + lifecycleHash(append([]byte(creationLinkSenderDomain), coverageBytes...)),
 				Framed:               len(frame.Items), Required: nRequired,
@@ -153,7 +165,11 @@ func prepareCreationLinkCatalog(cfg updateout.Config, event updateout.Event, jou
 // marshalStatus has a distinct outer bound; it changes neither the legacy
 // probe nor the exact body digest returned by prepareCreationLinkCatalog.
 func (selector creationLinkCatalogSelector) marshalStatus() ([]byte, error) {
-	if !validDiscoveryDigest(selector.CatalogInputBodySHA256) {
+	// The legacy shape is only retained to verify and replay the exact
+	// read-only status selector stored in an older journal. Neither missing
+	// nor simultaneous aliases identify a reserved body.
+	if !validDiscoveryDigest(selector.CatalogInputBodySHA256) ||
+		(selector.CreationLink == "") == (selector.LegacyCreationLink == "") {
 		return nil, errSourceProductLifecycleScope
 	}
 	body, err := json.Marshal(selector)
@@ -183,8 +199,9 @@ func (anchor sourceCreationLinkAnchor) selector() (creationLinkCatalogSelector, 
 func (anchor sourceCreationLinkAnchor) frame(selector creationLinkCatalogSelector) (creationLinkCatalogFrame, bool) {
 	var outer creationLinkCatalogWrapper
 	var frame creationLinkCatalogFrame
-	wire := []byte(selector.CreationLinkV1)
-	quoted, _ := json.Marshal(selector.CreationLinkV1)
+	opaque := selector.opaque()
+	wire := []byte(opaque)
+	quoted, _ := json.Marshal(opaque)
 	if len(wire) > 64<<10 || len(quoted) > 64<<10 || json.Unmarshal(wire, &outer) != nil || outer.Schema != "patris.product-creation-link.v1" {
 		return frame, false
 	}

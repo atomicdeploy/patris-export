@@ -127,43 +127,46 @@ func decodeSourceCreationLinkReceipt(status int, body []byte, namespace string, 
 	selector, exact := anchor.selector()
 	frame, anchored := anchor.frame(selector)
 	var wrapper creationLinkCatalogWrapper
-	if !exact || !anchored || json.Unmarshal([]byte(selector.CreationLinkV1), &wrapper) != nil {
+	if !exact || !anchored || json.Unmarshal([]byte(selector.opaque()), &wrapper) != nil {
 		return sourceCreationLinkReceipt{}, unknown
 	}
 	outer, ok := closedCreationLinkObject(body, "success", "data")
 	if !ok || !bytes.Equal(outer["success"], []byte("true")) {
 		return sourceCreationLinkReceipt{}, unknown
 	}
+	receiptMember := "creation_link_receipt"
+	if selector.legacy() {
+		receiptMember = "creation_link_receipt_v1"
+	}
 	data, ok := closedCreationLinkObject(outer["data"], "schema", "status", "event_id", "generated_at", "source",
-		"pending_products", "deferred_products", "observed_at", "creation_link_receipt_v1")
+		"pending_products", "deferred_products", "observed_at", receiptMember)
 	if !ok || !bytes.Equal(data["pending_products"], []byte("0")) || !bytes.Equal(data["deferred_products"], []byte("0")) {
 		return sourceCreationLinkReceipt{}, unknown
 	}
 	if _, ok := closedCreationLinkObject(data["source"], "id", "dataset", "revision"); !ok {
 		return sourceCreationLinkReceipt{}, unknown
 	}
-	var response struct {
-		sourceDeliveryReceiptProbe
-		Opaque string `json:"creation_link_receipt_v1"`
-	}
+	var response sourceDeliveryReceiptProbe
+	var opaque string
 	if json.Unmarshal(outer["data"], &response) != nil || response.Status != sourceDeliveryReceiptApplied ||
-		validateSourceDeliveryReceiptProbe(response.sourceDeliveryReceiptProbe, &canonical.Envelope{
+		json.Unmarshal(data[receiptMember], &opaque) != nil ||
+		validateSourceDeliveryReceiptProbe(response, &canonical.Envelope{
 			EventID: selector.EventID, GeneratedAt: selector.GeneratedAt, Source: selector.Source,
-		}) != nil || len(response.Opaque) > creationLinkOpaqueMaxBytes {
+		}) != nil || len(opaque) > creationLinkOpaqueMaxBytes {
 		return sourceCreationLinkReceipt{}, unknown
 	}
-	quoted, _ := json.Marshal(response.Opaque)
+	quoted, _ := json.Marshal(opaque)
 	if len(quoted) > creationLinkOpaqueMaxBytes {
 		return sourceCreationLinkReceipt{}, unknown
 	}
 	var receipt sourceCreationLinkReceipt
-	if json.Unmarshal([]byte(response.Opaque), &receipt) != nil {
+	if json.Unmarshal([]byte(opaque), &receipt) != nil {
 		return sourceCreationLinkReceipt{}, unknown
 	}
 	// The native receiver emits the compact Go-compatible inner JSON. Exact
 	// re-encoding rejects duplicate, case-aliased, null and unknown members.
 	compact, _ := json.Marshal(receipt)
-	if string(compact) != response.Opaque || receipt.Schema != "digitalogic.product-creation-link-receipt.v1" ||
+	if string(compact) != opaque || receipt.Schema != "digitalogic.product-creation-link-receipt.v1" ||
 		receipt.Namespace != namespace || receipt.FrameSHA256 != wrapper.FrameSHA256 || receipt.CatalogInputBodySHA256 != selector.CatalogInputBodySHA256 ||
 		receipt.SenderCoverageSHA256 != anchor.SenderCoverageSHA256 || !validDiscoveryDigest(receipt.ReceiverFloorSHA256) ||
 		receipt.Catalog != frame.Catalog || receipt.Coverage != frame.Coverage || len(receipt.Items) != len(frame.Items) {
@@ -197,7 +200,7 @@ func validCreationLinkWooID(id string) bool {
 }
 
 // Check exact keys without requiring the server's outer whitespace or field
-// order. The JSON string inside creation_link_receipt_v1 remains byte-exact.
+// order. The JSON string inside the selected receipt member remains byte-exact.
 func closedCreationLinkObject(raw []byte, keys ...string) (map[string]json.RawMessage, bool) {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	if v, err := d.Token(); err != nil || v != json.Delim('{') {

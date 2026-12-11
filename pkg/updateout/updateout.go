@@ -932,10 +932,13 @@ func EncodeProductSyncWithCreationLink(cfg Config, event Event, compactFrame str
 			extensions[key] = value
 		}
 	}
+	if _, exists := extensions["creation_link"]; exists {
+		return nil, errInvalidDestination
+	}
 	if _, exists := extensions["creation_link_v1"]; exists {
 		return nil, errInvalidDestination
 	}
-	extensions["creation_link_v1"] = quoted
+	extensions["creation_link"] = quoted
 	newContract.Extensions = &extensions
 	if (cfg.Mode == "full" || event.Type == "initial") && event.SnapshotContract != nil {
 		event.SnapshotContract = &newContract
