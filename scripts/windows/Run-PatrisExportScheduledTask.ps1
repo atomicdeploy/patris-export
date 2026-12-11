@@ -7,7 +7,9 @@ param(
     [string]$Debounce = "500ms",
     [string]$EnvironmentVariableNames = "",
     [string]$ExtraArgsBase64 = "",
-    [string]$ProcessStatePath = ""
+    [string]$ProcessStatePath = "",
+    [switch]$InspectReverseSshTunnel,
+    [string]$InspectReverseSshProfilePath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -47,6 +49,264 @@ function ConvertTo-ProcessArgument {
     }
     [void]$result.Append('"')
     return $result.ToString()
+}
+
+function Initialize-PatrisOfficeSshJob {
+    if ('Patris.Windows.OfficeSshProcess' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Patris.Windows {
+    // Install the job atomically at process creation, not after launching SSH.
+    // Task Scheduler may terminate the launcher without running PowerShell finally.
+    public sealed class OfficeSshProcess : IDisposable {
+        private IntPtr job, process;
+        public readonly int Id;
+        public readonly string StartUtc;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BasicLimit {
+            public long ProcessTime, JobTime;
+            public uint Flags;
+            public UIntPtr MinWorkingSet, MaxWorkingSet;
+            public uint ProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass, SchedulingClass;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ExtendedLimit {
+            public BasicLimit Basic;
+            public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes;
+            public UIntPtr ProcessMemory, JobMemory, PeakProcessMemory, PeakJobMemory;
+        }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct Startup {
+            public int Size;
+            public IntPtr Reserved, Desktop, Title;
+            public uint X, Y, XSize, YSize, XCount, YCount, Fill, Flags;
+            public ushort ShowWindow, ReservedSize;
+            public IntPtr Reserved2, StdIn, StdOut, StdErr;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct StartupEx {
+            public Startup Base;
+            public IntPtr Attributes;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ProcessInfo {
+            public IntPtr Process, Thread;
+            public int ProcessId, ThreadId;
+        }
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateJobObjectW(IntPtr attrs, IntPtr name);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetInformationJobObject(IntPtr job, int cls, ref ExtendedLimit limit, int size);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, UIntPtr attr, IntPtr value, UIntPtr size, IntPtr previous, IntPtr returned);
+        [DllImport("kernel32.dll")]
+        private static extern void DeleteProcThreadAttributeList(IntPtr list);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr processAttrs, IntPtr threadAttrs, bool inherit, uint flags, IntPtr env, string dir, ref StartupEx startup, out ProcessInfo info);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForSingleObject(IntPtr handle, uint duration);
+        [DllImport("kernel32.dll")]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        private static Win32Exception Failure(string stage) {
+            return new Win32Exception(Marshal.GetLastWin32Error(), stage);
+        }
+        public OfficeSshProcess(string executable, string command, string directory, string environment) {
+            IntPtr attributes = IntPtr.Zero, handles = IntPtr.Zero, env = IntPtr.Zero;
+            bool attributesInitialized = false;
+            try {
+                job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+                if (job == IntPtr.Zero) throw Failure("create Office SSH job");
+                ExtendedLimit limit = new ExtendedLimit();
+                limit.Basic.Flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                if (!SetInformationJobObject(job, 9, ref limit, Marshal.SizeOf(typeof(ExtendedLimit))))
+                    throw Failure("set Office SSH rollback custody");
+                IntPtr bytes = IntPtr.Zero;
+                InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref bytes);
+                if (bytes == IntPtr.Zero) throw Failure("size Office SSH attributes");
+                attributes = Marshal.AllocHGlobal(bytes);
+                if (!InitializeProcThreadAttributeList(attributes, 1, 0, ref bytes))
+                    throw Failure("initialize Office SSH attributes");
+                attributesInitialized = true;
+                handles = Marshal.AllocHGlobal(IntPtr.Size);
+                Marshal.WriteIntPtr(handles, job);
+                if (!UpdateProcThreadAttribute(attributes, 0, new UIntPtr(0x0002000D), handles,
+                    new UIntPtr((uint)IntPtr.Size), IntPtr.Zero, IntPtr.Zero))
+                    throw Failure("attach Office SSH job at process creation");
+                env = Marshal.StringToHGlobalUni(environment);
+                StartupEx startup = new StartupEx();
+                startup.Base.Size = Marshal.SizeOf(typeof(StartupEx));
+                startup.Attributes = attributes;
+                ProcessInfo info;
+                // EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW
+                if (!CreateProcessW(executable, new StringBuilder(command), IntPtr.Zero, IntPtr.Zero,
+                    false, 0x08080400, env, directory, ref startup, out info))
+                    throw Failure("start owned Office SSH child");
+                process = info.Process;
+                Id = info.ProcessId;
+                CloseHandle(info.Thread);
+                long created, exited, kernel, user;
+                if (!GetProcessTimes(process, out created, out exited, out kernel, out user))
+                    throw Failure("read owned Office SSH start time");
+                StartUtc = DateTime.FromFileTimeUtc(created).ToString("O");
+            } catch {
+                Dispose();
+                throw;
+            } finally {
+                if (attributesInitialized) DeleteProcThreadAttributeList(attributes);
+                if (attributes != IntPtr.Zero) Marshal.FreeHGlobal(attributes);
+                if (handles != IntPtr.Zero) Marshal.FreeHGlobal(handles);
+                if (env != IntPtr.Zero) Marshal.FreeHGlobal(env);
+            }
+        }
+
+        public bool WaitForExit(uint milliseconds) {
+            uint result = WaitForSingleObject(process, milliseconds);
+            if (result == 0) return true;
+            if (result == 258) return false;
+            throw Failure("wait for owned Office SSH child");
+        }
+        public void Dispose() {
+            if (job != IntPtr.Zero) { CloseHandle(job); job = IntPtr.Zero; }
+            if (process != IntPtr.Zero) {
+                uint stopped = WaitForSingleObject(process, 5000);
+                CloseHandle(process);
+                process = IntPtr.Zero;
+                if (stopped != 0) throw new InvalidOperationException("Office SSH child exit unconfirmed");
+            }
+        }
+    }
+}
+'@
+}
+
+function Get-PatrisOfficeReversePlan {
+    param([string]$WorkingDirectory)
+    $path = if ($InspectReverseSshProfilePath) { $InspectReverseSshProfilePath } else { Join-Path $WorkingDirectory "patris-reverse-ssh.json" }
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    $item = Get-Item -LiteralPath $path -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 2048) {
+        throw "The reverse SSH profile must be a small regular local file."
+    }
+    $raw = Get-Content -LiteralPath $path -Raw
+    if ([regex]::Matches($raw, '"[^"\\]+"\s*:').Count -ne 9) { throw "The reverse SSH profile has an unexpected key count." }
+    $profile = $raw | ConvertFrom-Json
+    $keys = @($profile.PSObject.Properties.Name)
+    $expectedKeys = @("schema","enabled","machine","host","user","ssh_port","remote_port","local_port","ssh_executable_sha256")
+    if ($keys.Count -ne $expectedKeys.Count -or @($keys | Where-Object { $_ -cnotin $expectedKeys }).Count -ne 0 -or
+        $profile.schema -cne "patris.loopback-reverse-ssh/v1" -or $profile.enabled -isnot [bool] -or
+        [string]$profile.machine -notmatch '^[A-Za-z0-9][A-Za-z0-9-]{0,62}$' -or
+        [string]$profile.host -notmatch '^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$' -or
+        [string]$profile.user -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$' -or
+        [string]$profile.ssh_executable_sha256 -cnotmatch '^[0-9a-f]{64}$') {
+        throw "The reverse SSH profile is invalid."
+    }
+    foreach ($port in @($profile.ssh_port,$profile.remote_port,$profile.local_port)) {
+        if (($port -isnot [int] -and $port -isnot [long]) -or $port -lt 1 -or $port -gt 65535) { throw "An SSH profile port is invalid." }
+    }
+    $sshDir = Join-Path $env:SystemRoot "System32\OpenSSH"
+    $ssh = Join-Path $sshDir "ssh.exe"
+    $keygen = Join-Path $sshDir "ssh-keygen.exe"
+    $identity = Join-Path $env:USERPROFILE ".ssh\id_rsa"
+    $hosts = Join-Path $env:USERPROFILE ".ssh\known_hosts"
+    $hostName = [string]$profile.host
+    $peer = "$($profile.user)@$hostName"
+    $forward = "127.0.0.1:$($profile.remote_port):127.0.0.1:$($profile.local_port)"
+    if ($profile.enabled -or $InspectReverseSshTunnel) {
+        if ($env:COMPUTERNAME -ine $profile.machine -or !(Test-Path -LiteralPath $ssh -PathType Leaf) -or
+            !(Test-Path -LiteralPath $keygen -PathType Leaf) -or !(Test-Path -LiteralPath $identity -PathType Leaf) -or
+            !(Test-Path -LiteralPath $hosts -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $ssh -Algorithm SHA256).Hash -ine $profile.ssh_executable_sha256) {
+            throw "The reverse SSH workstation, executable or existing identity preimage does not match."
+        }
+        $pinHost = if ($profile.ssh_port -eq 22) { $hostName } else { "[$hostName]:$($profile.ssh_port)" }
+        & $keygen -F $pinHost -f $hosts 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "The previously enrolled SSH host pin is not present." }
+        Initialize-PatrisOfficeSshJob
+    }
+    $arguments = @("-F", "none", "-N", "-T", "-p", [string]$profile.ssh_port,
+        "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+        "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+        "-o", "StrictHostKeyChecking=accept-new", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+        "-i", $identity, "-R", $forward, $peer)
+    $command = (@($ssh) + $arguments | ForEach-Object { ConvertTo-ProcessArgument ([string]$_) }) -join " "
+    [pscustomobject]@{
+        Enabled = $profile.enabled
+        Executable = $ssh
+        ExecutableSha256 = [string]$profile.ssh_executable_sha256
+        Peer = $peer
+        LocalPort = $profile.local_port
+        Reverse = $forward
+        Arguments = $arguments
+        Command = $command
+    }
+}
+
+function New-PatrisOfficeSshEnvironment {
+    # The launcher has imported Patris task credentials. Do not copy them,
+    # agents, proxy variables, or any broker/provider credentials into SSH.
+    $keys = @("ALLUSERSPROFILE", "APPDATA", "HOME", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA",
+        "SystemDrive", "SystemRoot", "TEMP", "TMP", "USERDOMAIN", "USERNAME", "USERPROFILE", "WINDIR")
+    $entries = @("PATH=$env:SystemRoot\System32;$env:SystemRoot\System32\OpenSSH")
+    foreach ($key in $keys) {
+        $value = [Environment]::GetEnvironmentVariable($key)
+        if ($value) { $entries += "$key=$value" }
+    }
+    (($entries | Sort-Object) -join [char]0) + [char]0 + [char]0
+}
+
+function Start-PatrisOfficeSshChild {
+    param($Profile, $PatrisProcess, [string]$WorkingDirectory)
+    if ($PatrisProcess.HasExited) { return $null }
+    $localOwner = @(Get-NetTCPConnection -LocalPort $Profile.LocalPort -State Listen -ErrorAction SilentlyContinue |
+        Where-Object { $_.OwningProcess -eq $PatrisProcess.Id -and $_.LocalAddress -in @("0.0.0.0", "127.0.0.1", "::") })
+    if ($localOwner.Count -eq 0) { return $null }
+    $forwardPattern = [regex]::Escape($Profile.Reverse) + '(?=\s|"|$)'
+    $existing = @(Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" |
+        Where-Object { $_.CommandLine -match $forwardPattern })
+    if ($existing.Count -ne 0) { throw "An existing unowned SSH forward will not be replaced." }
+    [Patris.Windows.OfficeSshProcess]::new(
+        $Profile.Executable, $Profile.Command, $WorkingDirectory, (New-PatrisOfficeSshEnvironment))
+}
+
+function Write-PatrisOfficeSshReceipt {
+    param($Profile, $Child, [string]$ReceiptPath, [string]$LauncherStartedUtc)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $fingerprint = [BitConverter]::ToString(
+            $hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($Profile.Command))
+        ).Replace("-", "").ToLowerInvariant()
+    } finally { $hash.Dispose() }
+    $temporary = "$ReceiptPath.$PID.tmp"
+    try {
+        [ordered]@{
+            schema = "patris.loopback-reverse-ssh-process/v1"
+            pid = $Child.Id
+            start_time_utc = $Child.StartUtc
+            executable = $Profile.Executable
+            executable_sha256 = $Profile.ExecutableSha256
+            launcher_pid = $PID
+            launcher_start_time_utc = $LauncherStartedUtc
+            command_sha256 = $fingerprint
+            reverse = $Profile.Reverse
+        } | ConvertTo-Json -Compress | Set-Content -LiteralPath $temporary -Encoding utf8
+        Move-Item -LiteralPath $temporary -Destination $ReceiptPath -Force
+    } finally {
+        if (Test-Path -LiteralPath $temporary -PathType Leaf) {
+            Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Get-DefaultProcessStatePath {
@@ -136,6 +396,23 @@ if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
     throw "Patris Export executable not found: $Executable"
 }
 
+$workingDirectory = Split-Path -Parent $Executable
+if ($InspectReverseSshProfilePath -and !$InspectReverseSshTunnel) {
+    throw "An alternate SSH profile path is supported for inspection only."
+}
+$officeProfile = Get-PatrisOfficeReversePlan -WorkingDirectory $workingDirectory
+if ($InspectReverseSshTunnel) {
+    if ($null -eq $officeProfile) { throw "No explicit reverse SSH profile is present." }
+    [pscustomobject]@{
+        Enabled = $officeProfile.Enabled
+        Peer = $officeProfile.Peer
+        Reverse = $officeProfile.Reverse
+        ExecutableSha256 = $officeProfile.ExecutableSha256
+        ProcessStarted = $false
+    }
+    exit 0
+}
+
 $names = @(
     $EnvironmentVariableNames.Split(
         [char[]]@(","),
@@ -184,7 +461,6 @@ if ($ExtraArgsBase64) {
 }
 
 $arguments = @("serve", $DbPath, "--addr", $Address, "--debounce", $Debounce) + $extraArguments
-$workingDirectory = Split-Path -Parent $Executable
 if (-not $ProcessStatePath) {
     $ProcessStatePath = Get-DefaultProcessStatePath -ExecutablePath $Executable
 }
@@ -274,6 +550,9 @@ $startedPid = 0
 $startedUtc = ""
 $stateTempPath = "$ProcessStatePath.$PID.tmp"
 $stateOwned = $false
+$officeChild = $null
+$officeReceipt = "$ProcessStatePath.reverse-ssh.json"
+$officeReceiptOwned = $false
 
 try {
     $launchingState = [ordered]@{
@@ -318,12 +597,68 @@ try {
         $runningState | ConvertTo-Json -Compress |
             Set-Content -LiteralPath $stateTempPath -Encoding utf8
         Move-Item -LiteralPath $stateTempPath -Destination $ProcessStatePath -Force
-        $process.WaitForExit()
+        if (!$officeProfile -or !$officeProfile.Enabled) {
+            $process.WaitForExit()
+        } else {
+            $retryClock = [Diagnostics.Stopwatch]::StartNew()
+            $retryAt = 0L
+            $retryDelay = 5000L
+            $childStarted = 0L
+            $officeHeld = $false
+            while (!$process.WaitForExit(1000)) {
+                if ($officeHeld) { continue }
+                try {
+                    if ($officeChild) {
+                        if (!$officeChild.WaitForExit(0)) { continue }
+                        $officeChild.Dispose()
+                        $officeChild = $null
+                        if ($retryClock.ElapsedMilliseconds - $childStarted -gt 120000) { $retryDelay = 5000L }
+                        $retryAt = $retryClock.ElapsedMilliseconds + $retryDelay
+                        $retryDelay = [Math]::Min(60000L, $retryDelay * 2)
+                        continue
+                    }
+                    if ($retryClock.ElapsedMilliseconds -lt $retryAt) { continue }
+                    $officeChild = Start-PatrisOfficeSshChild -Profile $officeProfile -PatrisProcess $process -WorkingDirectory $workingDirectory
+                    if (!$officeChild) { continue }
+                    $childStarted = $retryClock.ElapsedMilliseconds
+                    Write-PatrisOfficeSshReceipt -Profile $officeProfile -Child $officeChild -ReceiptPath $officeReceipt -LauncherStartedUtc $launcherStartedUtc
+                    $officeReceiptOwned = $true
+                } catch {
+                    if ($officeChild) {
+                        try { $officeChild.Dispose() }
+                        catch {
+                            $officeHeld = $true
+                            $officeReceiptOwned = $false
+                            Write-Warning "Reverse SSH restart is blocked until previous child custody is confirmed."
+                        } finally { $officeChild = $null }
+                    }
+                    Write-Warning "The managed reverse SSH child is held; ordinary Patris delivery is unchanged."
+                    $retryAt = $retryClock.ElapsedMilliseconds + $retryDelay
+                    $retryDelay = [Math]::Min(60000L, $retryDelay * 2)
+                }
+            }
+        }
         exit $process.ExitCode
     } finally {
         Pop-Location
     }
 } finally {
+    if ($officeChild) {
+        try { $officeChild.Dispose() }
+        catch {
+            $officeReceiptOwned = $false
+            Write-Warning "Reverse SSH child shutdown requires exact owner readback."
+        }
+    }
+    if ($officeReceiptOwned -and (Test-Path -LiteralPath $officeReceipt -PathType Leaf)) {
+        try {
+            $recorded = Get-Content -LiteralPath $officeReceipt -Raw | ConvertFrom-Json
+            if ($recorded.schema -ceq "patris.loopback-reverse-ssh-process/v1" -and
+                [int]$recorded.launcher_pid -eq $PID -and $recorded.launcher_start_time_utc -ceq $launcherStartedUtc) {
+                Remove-Item -LiteralPath $officeReceipt -Force
+            }
+        } catch { Write-Warning "The reverse SSH receipt was preserved for readback." }
+    }
     if ($process) {
         try {
             try {

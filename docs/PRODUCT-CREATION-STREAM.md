@@ -70,6 +70,48 @@ feed or use a DHCP lease as permanent server identity. Verify the stream
 capability on the intended running binary and require the selected subprotocol
 before consuming data: an older build can ignore an unknown protocol.
 
+### Optional managed Windows reverse SSH
+
+The existing Windows scheduled-task launcher can own one optional loopback
+reverse SSH child. With no `patris-reverse-ssh.json` next to the executable,
+no tunnel is launched. The operator-only profile uses this shape:
+
+```json
+{
+  "schema": "patris.loopback-reverse-ssh/v1",
+  "enabled": false,
+  "machine": "EXAMPLE-WORKSTATION",
+  "host": "relay.example.org",
+  "user": "example-user",
+  "ssh_port": 22,
+  "remote_port": 18443,
+  "local_port": 18080,
+  "ssh_executable_sha256": "<approved System32 OpenSSH executable SHA-256>"
+}
+```
+
+Keep the profile disabled until the machine, approved SSH executable,
+existing `id_rsa`, saved host key and remote loopback port are verified.
+`Run-PatrisExportScheduledTask.ps1 -InspectReverseSshTunnel` with the usual
+executable and DB path arguments validates the profile and reports the
+selected peer/forward without opening the database or starting a child.
+Add `-InspectReverseSshProfilePath` to validate a proposed profile outside
+the staging directory without modifying the checked package.
+The task runs SSH without reading implicit per-host forwards or inheriting
+the application credential environment. Its one explicit reverse forward
+binds both sides to `127.0.0.1`; configure the existing remote sshd not to
+override this bind. Verify the actual sshd listener and its backend separately.
+
+The SSH child starts only after the recorded Patris process owns the local
+listener. A Windows Job Object owns the SSH child from process creation, so
+normal task stop and abrupt launcher exit both reap it. A dropped connection
+can restart the owned SSH child with bounded backoff without restarting
+Patris. Do not adopt or kill an unowned SSH process: the managed restarter
+holds if the matching forward survives shutdown. Keep the prior file and
+task preimages, and use the owning task's guarded Stop and Start when changing
+or rolling back the profile. A running SSH PID is not proof of remote
+forward acceptance or receipt custody.
+
 ## Wire contract
 
 Client offers `Sec-WebSocket-Protocol: patris.lifecycle` and sends
