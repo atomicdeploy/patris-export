@@ -239,14 +239,25 @@ credential, queue, browser WebSocket topic or provider API is introduced.
    including the original message ID before editing it. No status authorizes
    another write of an uncertain attempt.
 
-**Coverage limit:** If more than eight eligible creations share one catalog
-input, the JSON frame exceeds its byte budget, or the original row hash no
-longer matches, the active input reports `creation_link_coverage_incomplete`.
-All original observations and latest catalog state are retained; no partial
-witness batch or ordinary fallback is sent. Check `source_delivery_outbox` in
-`/api/status`. Keep production enrollment off until an ordered continuation is
-qualified with the same WordPress receiver: it must preserve all original
-events and exact first-row hashes, leave the original full snapshot distinct,
-and prove that nine or more products settle once each without starving normal
-catalog updates. Do not clear the queue, raise only the producer's wire limit,
-or resend with fabricated lineage.
+**Coverage and ordered continuation:** A single frame is still limited to
+eight creations and to the existing encoded byte budget. For a larger
+eligible input, the existing worker obtains both the exact current ordinary
+receipt and the source-wide complete pricing revision receipt for its retained
+raw input. It then reserves ordered, additive parts before sending. Each part
+uses the corresponding cumulative raw source revision and waits for its own
+native Woo marker. A distinct transport generation time and ID order the
+parts; they do not change the stored observation, captured event or first-row
+hash. The final full transport snapshot uses the original products, catalog
+structure, quarantine and raw source revision. It advances the catalog slot
+only after ordinary current and source-wide complete receipts agree on it.
+When a write outcome is unknown, it continues reading the exact receipt and
+never sends that write again; later snapshots remain in the existing latest
+slot. Authenticated manual delivery cannot overtake the protected lane.
+
+If the exact original row hash no longer matches, the raw prior receipt
+cannot be proven, a required record cannot fit, or receiver state is
+inconclusive, the active input reports or retains a hold instead of claiming
+coverage. Check `source_delivery_outbox` in `/api/status`. Do not clear the
+queue, enlarge just the producer's limit, or substitute a current row as the
+original capture. Before production enrollment, coordinate an exact package,
+the actual WordPress receiver and broker, and an authorized no-replay test.

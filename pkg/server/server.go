@@ -1992,6 +1992,7 @@ func (s *Server) handlePostRefreshWait(w http.ResponseWriter, r *http.Request, s
 		writeRefreshWaitError(w, status, false, "", code)
 		return
 	}
+	fullNativeInput := contract
 
 	if productCode != "" {
 		for _, code := range contract.QuarantinedCodes {
@@ -2020,7 +2021,8 @@ func (s *Server) handlePostRefreshWait(w http.ResponseWriter, r *http.Request, s
 		contract = s.selectFreshSourceDelivery(contract, productCode, cfg, deliveryConfig)
 		deliveryConfig.Mode = "changes"
 	}
-	if creationLinkEnabled(deliveryConfig) && !s.sourceDeliveryOutbox.ordinaryCatalogAllowedWithCreationLink(contract) {
+	protectedManual := creationLinkEnabled(deliveryConfig)
+	if protectedManual && !s.sourceDeliveryOutbox.beginNativeManualCatalog(contract) {
 		terminalCode = "creation_link_observation_required"
 		writeRefreshWaitError(w, http.StatusConflict, false, contract.Source.Revision, terminalCode)
 		return
@@ -2049,6 +2051,9 @@ func (s *Server) handlePostRefreshWait(w http.ResponseWriter, r *http.Request, s
 	ctx = s.pricingCommandContext(ctx, cfg, deliveryConfig)
 	ackKey := s.sourceDeliveryKey(cfg, deliveryConfig)
 	result, err := dispatch(ctx, deliveryConfig, event)
+	if protectedManual {
+		s.sourceDeliveryOutbox.finishNativeManualCatalog(contract, fullNativeInput, result, err)
+	}
 	s.recordSourceDeliveryAcknowledgement(ackKey, deliveryConfig, event, result, err)
 	dispatchDiagnostic := refreshDispatchDetails(result, err, dispatchStarted)
 	diagnostic.mu.Lock()

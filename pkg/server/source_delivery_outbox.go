@@ -46,8 +46,9 @@ type sourceDeliveryOutboxEntry struct {
 	OutcomeUnknown   bool      `json:"outcome_unknown,omitempty"`
 	// Nonempty only for an enrolled creation-link input. An older reader
 	// must not treat a sealed write as a legacy replayable catalog request.
-	ProtectedCreationLink bool       `json:"protected_creation_link,omitempty"`
-	ProtectedNextProbeAt  *time.Time `json:"protected_next_probe_at,omitempty"`
+	ProtectedCreationLink bool                        `json:"protected_creation_link,omitempty"`
+	ProtectedNextProbeAt  *time.Time                  `json:"protected_next_probe_at,omitempty"`
+	CreationContinuation  *sourceCreationContinuation `json:"creation_continuation,omitempty"`
 }
 
 type sourceDeliveryContractIdentity struct {
@@ -289,16 +290,17 @@ func (outbox *sourceDeliveryOutbox) captureProductObservationLocked(cfg appconfi
 		return errSourceProductCreations
 	}
 	journal := outbox.productCreations
+	var initialHead *sourceNativeCatalogHead
 	if journal.lifecycle != nil && journal.lifecycle.native != nil && journal.state.Seen == nil {
-		native := journal.lifecycle.native
-		if !native.matchesBaseline(snapshot) {
+		var err error
+		if initialHead, err = journal.lifecycle.native.initialCatalogHead(snapshot); err != nil {
 			// The watcher cannot silently seed against an out-of-date or
 			// repriced receiver copy and thereby hide a genuine new product.
 			return errSourceProductLifecycleScope
 		}
 	}
 	before := journal.captured
-	if err := journal.observeAt(snapshot, deleted, observedAt, queuedAt); err != nil {
+	if err := journal.observeWithNativeHead(snapshot, deleted, observedAt, queuedAt, initialHead); err != nil {
 		return err
 	}
 	if journal.captured > before {
@@ -590,6 +592,13 @@ func (outbox *sourceDeliveryOutbox) processOnce() (bool, time.Duration) {
 		}
 		switch probe.Status {
 		case sourceDeliveryReceiptApplied, sourceDeliveryReceiptSuperseded:
+			input := sourceDeliveryEntryContract(&entry)
+			confirmed := probe.Status == sourceDeliveryReceiptApplied && probe.PendingProducts == 0 && probe.DeferredProducts == 0 &&
+				input != nil && validateSourceDeliveryReceiptProbe(probe, input) == nil
+			if err := outbox.retainNativeCatalogHeadLocked(entry, confirmed); err != nil {
+				outbox.mu.Unlock()
+				return true, outbox.retryDelay(entry.ProbeAttempts)
+			}
 			pending, persistErr := outbox.completeActiveLocked(entry, probe.Source)
 			outbox.mu.Unlock()
 			if persistErr != nil {
@@ -667,6 +676,9 @@ func (outbox *sourceDeliveryOutbox) processOnce() (bool, time.Duration) {
 		completedSource := sourceDeliveryEntryContract(&entry).Source
 		if result.Delivery != nil {
 			completedSource = result.Delivery.Source
+		}
+		if err := outbox.retainNativeCatalogHeadLocked(entry, nativeCatalogReceiptComplete(result, sourceDeliveryEntryContract(&entry))); err != nil {
+			return true, outbox.retryDelay(entry.Attempts)
 		}
 		pending, err := outbox.completeActiveLocked(entry, completedSource)
 		if err != nil {
@@ -878,6 +890,9 @@ func validateSourceDeliveryOutboxState(state sourceDeliveryOutboxState) error {
 			return errSourceDeliveryOutbox
 		}
 		if entry.ProtectedNextProbeAt != nil && (!entry.ProtectedCreationLink || !entry.OutcomeUnknown || entry.ProbeAttempts == 0 || entry.ProtectedNextProbeAt.IsZero()) {
+			return errSourceDeliveryOutbox
+		}
+		if entry.CreationContinuation != nil && (!entry.ProtectedCreationLink || !entry.CreationContinuation.valid(entry.Event.SnapshotContract)) {
 			return errSourceDeliveryOutbox
 		}
 		switch entry.State {

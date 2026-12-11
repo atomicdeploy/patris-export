@@ -258,12 +258,18 @@ func (outbox *sourceDeliveryOutbox) reserveCreationLinkCatalog() (preparedCreati
 }
 
 func (outbox *sourceDeliveryOutbox) reserveCreationLinkCatalogLocked(cfg appconfig.Config) (preparedCreationLinkCatalog, error) {
+	if outbox.state.Active == nil {
+		return preparedCreationLinkCatalog{}, errSourceProductLifecycleScope
+	}
+	return outbox.reserveCreationLinkInputLocked(cfg, cfg.SendUpdates, outbox.state.Active.Event, sourceDeliveryEntryContract(outbox.state.Active), "")
+}
+
+func (outbox *sourceDeliveryOutbox) reserveCreationLinkInputLocked(cfg appconfig.Config, delivery updateout.Config, event updateout.Event, input *canonical.Envelope, expectedBodyHash string) (preparedCreationLinkCatalog, error) {
 	active, journal := outbox.state.Active, outbox.productCreations
 	if active == nil || active.Attempts != 0 || active.OutcomeUnknown || active.State != "pending" ||
 		journal == nil || !cfg.SendUpdates.CaptureProductCreations || outbox.state.DestinationKey != sourceDeliveryDestinationKey(cfg) {
 		return preparedCreationLinkCatalog{}, errSourceProductLifecycleScope
 	}
-	input := sourceDeliveryEntryContract(active)
 	if input == nil {
 		return preparedCreationLinkCatalog{}, errSourceProductLifecycleScope
 	}
@@ -275,11 +281,12 @@ func (outbox *sourceDeliveryOutbox) reserveCreationLinkCatalogLocked(cfg appconf
 			return preparedCreationLinkCatalog{}, errSourceProductLifecycleScope
 		}
 	}
-	prepared, err := prepareCreationLinkCatalog(cfg.SendUpdates, active.Event, journal.state)
+	prepared, err := prepareCreationLinkCatalog(delivery, event, journal.state)
 	if err != nil {
 		return preparedCreationLinkCatalog{}, err
 	}
-	if prepared.Framed == 0 || prepared.Selector.EventID != input.EventID || prepared.Selector.GeneratedAt != input.GeneratedAt ||
+	if prepared.Framed == 0 || (expectedBodyHash != "" && expectedBodyHash != prepared.Selector.CatalogInputBodySHA256) ||
+		prepared.Selector.EventID != input.EventID || prepared.Selector.GeneratedAt != input.GeneratedAt ||
 		!prepared.Selector.Source.SameIdentity(input.Source) {
 		return preparedCreationLinkCatalog{}, errSourceProductLifecycleScope
 	}

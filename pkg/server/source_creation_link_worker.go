@@ -61,6 +61,10 @@ func (outbox *sourceDeliveryOutbox) processProtectedCreationLinkLocked(cfg appco
 	if active == nil || j == nil || j.state.Seen == nil || rt.destination != outbox.state.DestinationKey {
 		return true, active != nil, sourceDeliveryRetryMaximum
 	}
+	if active.CreationContinuation != nil {
+		pending, delay := outbox.processCreationContinuationLocked(cfg, rt, active)
+		return true, pending, delay
+	}
 	input := sourceDeliveryEntryContract(active)
 	if input == nil {
 		return true, true, sourceDeliveryRetryMaximum
@@ -72,14 +76,7 @@ func (outbox *sourceDeliveryOutbox) processProtectedCreationLinkLocked(cfg appco
 			return true, true, sourceDeliveryRetryMaximum
 		}
 	}
-	var anchor sourceCreationLinkAnchor
-	var selector creationLinkCatalogSelector
-	for _, saved := range j.state.CatalogAnchors {
-		if candidate, ok := saved.selector(); ok && candidate.EventID == input.EventID {
-			anchor, selector = saved, candidate
-			break
-		}
-	}
+	anchor, selector := j.creationLinkAnchorForInput(input)
 	if !active.ProtectedCreationLink || anchor.StatusSelectorJSON == "" {
 		prepared, err := prepareCreationLinkCatalog(cfg.SendUpdates, active.Event, j.state)
 		if err != nil {
@@ -95,7 +92,9 @@ func (outbox *sourceDeliveryOutbox) processProtectedCreationLinkLocked(cfg appco
 			// ambiguous coverage. In particular the ninth row stays held.
 			active.ProtectedCreationLink = true
 			active.FailureCode = "creation_link_coverage_incomplete"
-			_ = outbox.persistLocked()
+			if err := outbox.persistLocked(); err == nil && active.Attempts == 0 && !active.OutcomeUnknown && prepared.Required > prepared.Framed && j.state.NativeHead != nil {
+				return true, true, outbox.reserveNativeContinuationLocked(cfg, rt, active)
+			}
 			return true, true, sourceDeliveryRetryMaximum
 		}
 		active.ProtectedCreationLink, active.FailureCode = true, ""
@@ -106,9 +105,25 @@ func (outbox *sourceDeliveryOutbox) processProtectedCreationLinkLocked(cfg appco
 		selector = prepared.Selector
 		anchor = j.state.CatalogAnchors[selector.CatalogInputBodySHA256]
 	}
+	pending, delay = outbox.processAnchoredCreationInputLocked(cfg, rt, active, input, active.Event, cfg.SendUpdates, anchor, selector)
+	return true, pending, delay
+}
+
+func (j *sourceProductCreations) creationLinkAnchorForInput(input *canonical.Envelope) (sourceCreationLinkAnchor, creationLinkCatalogSelector) {
+	for _, saved := range j.state.CatalogAnchors {
+		if candidate, ok := saved.selector(); ok && candidate.EventID == input.EventID {
+			return saved, candidate
+		}
+	}
+	return sourceCreationLinkAnchor{}, creationLinkCatalogSelector{}
+}
+
+func (outbox *sourceDeliveryOutbox) processAnchoredCreationInputLocked(cfg appconfig.Config, rt *protectedCreationLinkRuntime, active *sourceDeliveryOutboxEntry,
+	input *canonical.Envelope, event updateout.Event, delivery updateout.Config, anchor sourceCreationLinkAnchor, selector creationLinkCatalogSelector) (pending bool, delay time.Duration) {
+	j := outbox.productCreations
 	frame, anchored := anchor.frame(selector)
 	if !anchored || anchor.DestinationKey != rt.destination || !selector.Source.SameIdentity(input.Source) || selector.GeneratedAt != input.GeneratedAt {
-		return true, true, sourceDeliveryRetryMaximum
+		return true, sourceDeliveryRetryMaximum
 	}
 	ctx := outbox.server.backgroundCtx
 	if ctx == nil {
@@ -120,61 +135,82 @@ func (outbox *sourceDeliveryOutbox) processProtectedCreationLinkLocked(cfg appco
 			if row != nil && row.NativeWitness != nil && row.NativeWitness.WitnessOK {
 				continue
 			}
-			return true, true, outbox.processNativeWitnessLocked(ctx, cfg, rt, selector, item, row)
+			return true, outbox.processNativeWitnessLocked(ctx, cfg, rt, selector, item, row)
 		}
-		body, err := updateout.EncodeProductSyncWithCreationLink(cfg.SendUpdates, active.Event, selector.CreationLinkV1)
+		body, err := updateout.EncodeProductSyncWithCreationLink(delivery, event, selector.CreationLinkV1)
 		if err != nil || "sha256:"+lifecycleHash(body) != selector.CatalogInputBodySHA256 {
-			return true, true, sourceDeliveryRetryMaximum
+			return true, sourceDeliveryRetryMaximum
 		}
 		active.Attempts, active.OutcomeUnknown, active.State = 1, true, "attempting"
 		if err := outbox.persistLocked(); err != nil {
-			return true, true, outbox.retryDelay(1)
+			return true, outbox.retryDelay(1)
 		}
 		// Even a successful transport response is not a native Woo marker.
 		// Only the next guarded read can advance active/latest.
 		outbox.protectedExchangeLocked(func() ([]byte, int, error) {
 			return rt.write(ctx, cfg, body, creationLinkReceiptMaxBytes)
 		})
-		return true, true, 0
+		return true, 0
 	}
-	now := outbox.now().UTC()
-	if active.ProtectedNextProbeAt != nil && active.ProtectedNextProbeAt.After(now) {
-		return true, true, active.ProtectedNextProbeAt.Sub(now)
-	}
-	active.ProbeAttempts = min(active.ProbeAttempts+1, protectedCreationLinkProbeSaturation)
-	due := now.Add(outbox.retryDelay(active.ProbeAttempts))
-	active.ProtectedNextProbeAt = &due
-	if err := outbox.persistLocked(); err != nil {
-		return true, true, outbox.retryDelay(active.ProbeAttempts)
+	if wait, ready := outbox.reserveProtectedProbeLocked(active); !ready {
+		return true, wait
 	}
 	status, code, err := outbox.protectedExchangeLocked(func() ([]byte, int, error) {
 		return rt.status(ctx, cfg, []byte(anchor.StatusSelectorJSON), creationLinkReceiptMaxBytes)
 	})
 	if err != nil || outbox.state.Active != active || outbox.state.DestinationKey != rt.destination {
-		return true, true, outbox.retryDelay(active.ProbeAttempts)
+		return true, outbox.retryDelay(active.ProbeAttempts)
 	}
 	if _, err := decodeSourceCreationLinkReceipt(code, status, rt.namespace, anchor); err != nil {
-		return true, true, outbox.retryDelay(active.ProbeAttempts)
+		return true, outbox.retryDelay(active.ProbeAttempts)
 	}
 	candidate := j.state
 	candidate.Seen = maps.Clone(candidate.Seen)
 	for _, item := range frame.Items {
 		row := candidate.Seen[item.ProductCode]
 		if row == nil || row.NativeWitness == nil || !row.NativeWitness.WitnessOK {
-			return true, true, sourceDeliveryRetryMaximum
+			return true, sourceDeliveryRetryMaximum
 		}
 		updated, witness := *row, *row.NativeWitness
 		witness.CatalogOK, updated.NativeWitness = true, &witness
 		candidate.Seen[item.ProductCode] = &updated
 	}
+	var headErr error
+	snapshot := active.Event.SnapshotContract
+	if active.CreationContinuation != nil {
+		snapshot, headErr = continuationAcceptedProjection(candidate.NativeHead, input)
+		if headErr != nil {
+			return true, sourceDeliveryRetryMaximum
+		}
+	}
+	next, headErr := newNativeCatalogHead(input, snapshot)
+	if headErr != nil || !candidate.NativeHead.accepts(next) {
+		return true, sourceDeliveryRetryMaximum
+	}
+	candidate.NativeHead = next
 	if err := j.persist(candidate); err != nil {
-		return true, true, outbox.retryDelay(active.ProbeAttempts)
+		return true, outbox.retryDelay(active.ProbeAttempts)
+	}
+	if active.CreationContinuation != nil {
+		return true, outbox.advanceCreationContinuationLocked(active)
 	}
 	more, err := outbox.completeActiveLocked(*active, input.Source)
 	if err != nil {
-		return true, true, outbox.retryDelay(active.ProbeAttempts)
+		return true, outbox.retryDelay(active.ProbeAttempts)
 	}
-	return true, more, 0
+	return more, 0
+}
+
+func (outbox *sourceDeliveryOutbox) reserveProtectedProbeLocked(active *sourceDeliveryOutboxEntry) (time.Duration, bool) {
+	now := outbox.now().UTC()
+	if active.ProtectedNextProbeAt != nil && active.ProtectedNextProbeAt.After(now) {
+		return active.ProtectedNextProbeAt.Sub(now), false
+	}
+	active.ProbeAttempts = min(active.ProbeAttempts+1, protectedCreationLinkProbeSaturation)
+	delay := outbox.retryDelay(active.ProbeAttempts)
+	due := now.Add(delay)
+	active.ProtectedNextProbeAt = &due
+	return delay, outbox.persistLocked() == nil
 }
 
 func (outbox *sourceDeliveryOutbox) processNativeWitnessLocked(ctx context.Context, cfg appconfig.Config, rt *protectedCreationLinkRuntime, selector creationLinkCatalogSelector, item sourceCreationLinkItem, row *sourceProductCreation) time.Duration {
@@ -244,6 +280,10 @@ func (outbox *sourceDeliveryOutbox) ordinaryCatalogAllowedWithCreationLink(input
 	}
 	outbox.mu.Lock()
 	defer outbox.mu.Unlock()
+	return outbox.ordinaryCatalogAllowedWithCreationLinkLocked(input)
+}
+
+func (outbox *sourceDeliveryOutbox) ordinaryCatalogAllowedWithCreationLinkLocked(input *canonical.Envelope) bool {
 	j := outbox.productCreations
 	if j == nil || j.lifecycle == nil || j.lifecycle.native == nil || j.state.Seen == nil || j.state.SourceID != input.Source.ID || j.state.Dataset != input.Source.Dataset {
 		return false
