@@ -41,6 +41,7 @@ try {
     & (Join-Path $PSScriptRoot "Test-ScheduledTaskTransientState.ps1")
     & (Join-Path $PSScriptRoot "Test-ScheduledTaskStartupWait.ps1")
     & (Join-Path $PSScriptRoot "Test-PatrisOfficeSshCustody.ps1")
+    & (Join-Path $PSScriptRoot "Test-PatrisProtectedEnvironment.ps1")
     New-Item -ItemType Directory -Path $testRoot | Out-Null
     $probeProgram = @'
 using System;

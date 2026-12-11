@@ -6,6 +6,7 @@ param(
     [string]$Address = ":18080",
     [string]$Debounce = "500ms",
     [string]$EnvironmentVariableNames = "",
+    [string]$ProtectedEnvironmentVariableNames = "",
     [string]$ExtraArgsBase64 = "",
     [string]$ProcessStatePath = "",
     [switch]$InspectReverseSshTunnel,
@@ -332,6 +333,59 @@ function Get-DefaultProcessStatePath {
     ) ($digest.Substring(0, 32) + ".json")
 }
 
+function Get-PatrisEnvironmentNames {
+    param([string]$List)
+    $result = @($List.Split([char[]]@(","), [StringSplitOptions]::RemoveEmptyEntries) |
+        ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($result.Count -ne (@($result | Sort-Object -Unique)).Count) {
+        throw "Environment variable names must be unique."
+    }
+    foreach ($name in $result) {
+        if ($name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { throw "Invalid environment variable name: $name" }
+    }
+    $result
+}
+
+function Assert-PatrisPrivateCredentialItem {
+    param([string]$Path, [bool]$Directory)
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer -ne $Directory -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Protected environment custody must use regular local files."
+    }
+    $sidType = [Security.Principal.SecurityIdentifier]
+    $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = Get-Acl -LiteralPath $Path
+    if (!$acl.AreAccessRulesProtected -or $acl.GetOwner($sidType).Value -cne $owner.Value) {
+        throw "Protected environment custody requires the task user and a non-inherited ACL."
+    }
+    $externalAllow = @($acl.GetAccessRules($true, $true, $sidType) | Where-Object {
+        $_.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
+        $_.IdentityReference.Value -notin @($owner.Value, "S-1-5-18")
+    })
+    if ($externalAllow.Count -ne 0) { throw "Protected environment custody allows an unrelated principal." }
+    if (!$Directory -and ($item.Length -lt 1 -or $item.Length -gt 4096)) {
+        throw "Protected environment credential size is invalid."
+    }
+}
+
+function Read-PatrisProtectedEnvironmentValue {
+    param([string]$Directory, [string]$Name)
+    if ($Name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { throw "Invalid protected environment name." }
+    Assert-PatrisPrivateCredentialItem -Path $Directory -Directory $true
+    $path = Join-Path $Directory "$Name.dpapi"
+    Assert-PatrisPrivateCredentialItem -Path $path -Directory $false
+    Add-Type -AssemblyName System.Security
+    $clear = $null
+    try {
+        $clear = [Security.Cryptography.ProtectedData]::Unprotect(
+            [IO.File]::ReadAllBytes($path), $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+        if ($clear.Length -lt 1 -or $clear.Length -gt 1024 -or @($clear | Where-Object { $_ -lt 33 -or $_ -gt 126 }).Count -ne 0) {
+            throw "Protected environment credential bytes are invalid."
+        }
+        [Text.Encoding]::ASCII.GetString($clear)
+    } finally { if ($clear) { [Array]::Clear($clear, 0, $clear.Length) } }
+}
+
 function ConvertTo-PatrisUtcInstant {
     param([Parameter(Mandatory = $true)][object]$Value)
 
@@ -413,24 +467,13 @@ if ($InspectReverseSshTunnel) {
     exit 0
 }
 
-$names = @(
-    $EnvironmentVariableNames.Split(
-        [char[]]@(","),
-        [System.StringSplitOptions]::RemoveEmptyEntries
-    ) |
-        ForEach-Object { $_.Trim() } |
-        Where-Object { $_ }
-)
-
-if ($names.Count -ne (@($names | Select-Object -Unique)).Count) {
-    throw "Environment variable names must be unique."
+$names = @(Get-PatrisEnvironmentNames -List $EnvironmentVariableNames)
+$protectedNames = @(Get-PatrisEnvironmentNames -List $ProtectedEnvironmentVariableNames)
+if (@($protectedNames | Where-Object { $_ -in $names }).Count -ne 0) {
+    throw "A protected environment import cannot also be a plain environment import."
 }
 
 foreach ($name in $names) {
-    if ($name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') {
-        throw "Invalid environment variable name: $name"
-    }
-
     $value = [Environment]::GetEnvironmentVariable($name, "User")
     if ([string]::IsNullOrEmpty($value)) {
         $value = [Environment]::GetEnvironmentVariable($name, "Machine")
@@ -440,6 +483,17 @@ foreach ($name in $names) {
     }
 
     [Environment]::SetEnvironmentVariable($name, $value, "Process")
+}
+if ($protectedNames.Count -gt 0) {
+    $protectedDirectory = Join-Path ([Environment]::GetFolderPath(
+        [Environment+SpecialFolder]::LocalApplicationData
+    )) "AtomicDeploy\PatrisExport\protected-environment"
+    foreach ($name in $protectedNames) {
+        try {
+            $value = Read-PatrisProtectedEnvironmentValue -Directory $protectedDirectory -Name $name
+            [Environment]::SetEnvironmentVariable($name, $value, "Process")
+        } finally { $value = $null }
+    }
 }
 
 $extraArguments = @()

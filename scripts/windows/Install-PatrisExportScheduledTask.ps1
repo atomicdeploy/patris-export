@@ -10,6 +10,8 @@ param(
     [string]$Debounce = "500ms",
     [ValidatePattern('^[A-Za-z_][A-Za-z0-9_]*$')]
     [string[]]$ImportEnvironmentVariable = @(),
+    [ValidatePattern('^[A-Za-z_][A-Za-z0-9_]*$')]
+    [string[]]$ImportProtectedEnvironmentVariable = @(),
     [string[]]$ExtraArgs = @(),
     [switch]$Start,
     [switch]$RequireOwnedAction
@@ -738,8 +740,10 @@ function Stop-PatrisTaskAndDeploymentProcess {
 
 function New-PatrisTaskAction {
     $environmentNames = @($ImportEnvironmentVariable | Select-Object -Unique)
-    if ($environmentNames.Count -ne $ImportEnvironmentVariable.Count) {
-        throw "Imported environment variable names must be unique."
+    $protectedEnvironmentNames = @($ImportProtectedEnvironmentVariable | Select-Object -Unique)
+    if (@($environmentNames + $protectedEnvironmentNames | Sort-Object -Unique).Count -ne
+        ($ImportEnvironmentVariable.Count + $ImportProtectedEnvironmentVariable.Count)) {
+        throw "Imported environment names must be unique across both custody types."
     }
     $powershell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
     if (-not (Test-Path -LiteralPath $powershell -PathType Leaf)) {
@@ -767,6 +771,9 @@ function New-PatrisTaskAction {
     )
     if ($environmentNames.Count -gt 0) {
         $argumentParts += @("-EnvironmentVariableNames", ($environmentNames -join ","))
+    }
+    if ($protectedEnvironmentNames.Count -gt 0) {
+        $argumentParts += @("-ProtectedEnvironmentVariableNames", ($protectedEnvironmentNames -join ","))
     }
     if ($ExtraArgs.Count -gt 0) {
         $extraArgsJson = ConvertTo-Json -Compress -InputObject @($ExtraArgs)

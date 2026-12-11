@@ -18,30 +18,62 @@ foreach ($name in @("ConvertTo-ProcessArgument", "Initialize-PatrisOfficeSshJob"
     if (!$definition) { throw "Missing maintained test seam: $name" }
     . ([ScriptBlock]::Create($definition.Extent.Text))
 }
-Initialize-PatrisOfficeSshJob
-
 function Wait-FixtureFile {
-    param([string]$Path)
+    param([string]$Path, [string]$Phase, [scriptblock]$Exited)
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         if (Test-Path -LiteralPath $Path -PathType Leaf) { return }
+        if (& $Exited) { throw "The local custody fixture exited before its $Phase receipt." }
         Start-Sleep -Milliseconds 100
-    } while ($clock.ElapsedMilliseconds -lt 10000)
-    throw "The local custody fixture did not produce its receipt."
+    } while ($clock.ElapsedMilliseconds -lt 20000)
+    throw "The local custody fixture did not produce its $Phase receipt."
 }
 
 $envName = "PATRIS_FIXTURE_OFFICE_TOKEN"
 $old = [Environment]::GetEnvironmentVariable($envName, "Process")
-$fixturePath = Join-Path $work "Child.ps1"
-@'
-param([string]$Receipt)
-$result = [ordered]@{
-    containsSentinel = [bool][Environment]::GetEnvironmentVariable("PATRIS_FIXTURE_OFFICE_TOKEN")
-    pid = $PID
+$fixtureExe = Join-Path $work "ReverseSshCustodyProbe.exe"
+# Compile the maintained native type once, with a tiny fixture entry point.
+# The probe never opens a socket or shell; both fault paths still use the
+# real Win32 implementation without nested Windows PowerShell cold starts.
+$jobInitializer = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Initialize-PatrisOfficeSshJob"
+}, $true)
+$jobSource = $jobInitializer.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+        $node.Value.Contains("public sealed class OfficeSshProcess")
+}, $true).Value
+if (!$jobSource) { throw "Cannot find the maintained Win32 job source." }
+$program = @'
+public static class ReverseSshCustodyProbe {
+    private static void Publish(string path, string json) {
+        System.IO.File.WriteAllText(path + ".tmp", json);
+        System.IO.File.Move(path + ".tmp", path);
+    }
+    public static int Main(string[] args) {
+        if (args.Length != 2) return 2;
+        if (args[0] == "child") {
+            bool inherited = !String.IsNullOrEmpty(Environment.GetEnvironmentVariable("PATRIS_FIXTURE_OFFICE_TOKEN"));
+            int pid = System.Diagnostics.Process.GetCurrentProcess().Id;
+            Publish(args[1], "{\"containsSentinel\":" + (inherited ? "true" : "false") + ",\"pid\":" + pid + "}");
+            System.Threading.Thread.Sleep(30000);
+            return 0;
+        }
+        if (args[0] != "supervisor") return 3;
+        string exe = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+        string cmd = "\"" + exe + "\" child \"" + args[1] + ".child\"";
+        string env = "SystemRoot=" + Environment.GetEnvironmentVariable("SystemRoot") + "\0\0";
+        using (var child = new Patris.Windows.OfficeSshProcess(exe, cmd, System.IO.Path.GetDirectoryName(exe), env)) {
+            Publish(args[1], "{\"pid\":" + child.Id + ",\"start\":\"" + child.StartUtc + "\"}");
+            System.Threading.Thread.Sleep(30000);
+        }
+        return 0;
+    }
 }
-[IO.File]::WriteAllText($Receipt, (ConvertTo-Json -InputObject $result -Compress))
-Start-Sleep -Seconds 30
-'@ | Set-Content -LiteralPath $fixturePath -Encoding utf8
+'@
+Add-Type -TypeDefinition ($jobSource + [Environment]::NewLine + $program) -OutputAssembly $fixtureExe -OutputType ConsoleApplication
+[void][Reflection.Assembly]::LoadFrom($fixtureExe)
 $normalReceipt = Join-Path $work "normal.json"
 $crashReceipt = Join-Path $work "crash.json"
 $worker = $null
@@ -49,11 +81,11 @@ $crashChild = $null
 
 try {
     [Environment]::SetEnvironmentVariable($envName, "isolated-token-sentinel-not-a-secret", "Process")
-    $parameters = @($powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $fixturePath, $normalReceipt)
+    $parameters = @($fixtureExe, "child", $normalReceipt)
     $command = ($parameters | ForEach-Object { ConvertTo-ProcessArgument $_ }) -join " "
-    $normal = [Patris.Windows.OfficeSshProcess]::new($powershell, $command, $work, (New-PatrisOfficeSshEnvironment))
+    $normal = [Patris.Windows.OfficeSshProcess]::new($fixtureExe, $command, $work, (New-PatrisOfficeSshEnvironment))
     try {
-        Wait-FixtureFile -Path $normalReceipt
+        Wait-FixtureFile -Path $normalReceipt -Phase "normal child" -Exited { $normal.WaitForExit(0) }
         $captured = Get-Content -LiteralPath $normalReceipt -Raw | ConvertFrom-Json
         if ($captured.containsSentinel -ne $false -or [int]$captured.pid -ne $normal.Id -or $normal.WaitForExit(0)) {
             throw "Fixture observed unexpected process identity or secret inheritance."
@@ -65,33 +97,14 @@ try {
     } finally { $normal.Dispose() }
     if (-not $exactNormal.HasExited) { throw "Normal managed Stop did not close the child process." }
 
-    $workerPath = Join-Path $work "OrphanProbe.ps1"
-@'
-param([string]$Launcher,[string]$Child,[string]$Receipt,[string]$Work)
-$ErrorActionPreference = "Stop"
-$powershell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
-$tokens = $null
-$errors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$tokens,[ref]$errors)
-foreach ($name in @("ConvertTo-ProcessArgument", "Initialize-PatrisOfficeSshJob", "New-PatrisOfficeSshEnvironment")) {
-    $definition=$ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
-    . ([ScriptBlock]::Create($definition.Extent.Text))
-}
-Initialize-PatrisOfficeSshJob
-$argv=@($powershell,"-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",$Child,"$Receipt.child")
-$cmd=($argv|ForEach-Object{ConvertTo-ProcessArgument $_})-join " "
-$childProcess=[Patris.Windows.OfficeSshProcess]::new($powershell,$cmd,$Work,(New-PatrisOfficeSshEnvironment))
-[IO.File]::WriteAllText($Receipt,(ConvertTo-Json -InputObject @{pid=$childProcess.Id;start=$childProcess.StartUtc} -Compress))
-Start-Sleep -Seconds 30
-'@ | Set-Content -LiteralPath $workerPath -Encoding utf8
-    $argv = @("-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",$workerPath,$launcher,$fixturePath,$crashReceipt,$work)
+    $argv = @("supervisor",$crashReceipt)
     $command = ($argv | ForEach-Object { ConvertTo-ProcessArgument $_ }) -join " "
-    $worker = Start-Process -FilePath $powershell -ArgumentList $command -WindowStyle Hidden -PassThru
-    Wait-FixtureFile -Path $crashReceipt
+    $worker = Start-Process -FilePath $fixtureExe -ArgumentList $command -WindowStyle Hidden -PassThru
+    Wait-FixtureFile -Path $crashReceipt -Phase "abrupt-supervisor test" -Exited { $worker.HasExited }
     $identity = Get-Content -LiteralPath $crashReceipt -Raw | ConvertFrom-Json
     $crashChild = Get-Process -Id ([int]$identity.pid)
     if ($crashChild.StartTime.ToUniversalTime().Ticks -ne ([DateTimeOffset]::Parse($identity.start)).UtcTicks -or
-        $crashChild.Path -ine $powershell) {
+        $crashChild.Path -ine $fixtureExe) {
         $crashChild = $null
         throw "The restart fixture child identity does not match the owned receipt."
     }

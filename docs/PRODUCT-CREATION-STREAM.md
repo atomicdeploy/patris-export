@@ -112,6 +112,17 @@ task preimages, and use the owning task's guarded Stop and Start when changing
 or rolling back the profile. A running SSH PID is not proof of remote
 forward acceptance or receipt custody.
 
+On Windows, the existing task installer also accepts
+`-ImportProtectedEnvironmentVariable` for explicitly named machine
+credentials. Under the task user's local application data, provision
+`AtomicDeploy\PatrisExport\protected-environment\<name>.dpapi` as raw
+CurrentUser DPAPI bytes. Both the directory and file must be owned by the
+task user, have protected ACLs limited to that user and SYSTEM, and not be
+reparse points. Only the name is present in the task action; this option does
+not use the User or Machine environment registry as a fallback. Protected
+and ordinary name lists cannot overlap. The value is decrypted only in the
+Patris launcher process and is not inherited by the SSH child.
+
 ## Wire contract
 
 Client offers `Sec-WebSocket-Protocol: patris.lifecycle` and sends
