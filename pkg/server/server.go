@@ -598,6 +598,7 @@ func browserConfig(cfg appconfig.Config) browserConfigView {
 	cfg.SendUpdates.URL = browserSafeURL(cfg.SendUpdates.URL)
 	cfg.SendUpdates.Headers = nil
 	cfg.SendUpdates.Command = nil
+	cfg.SendUpdates.LifecycleStream = nil
 	cfg.Edge.TargetURL = browserSafeURL(cfg.Edge.TargetURL)
 	cfg.Edge.Token = ""
 	cfg.Extra = nil
@@ -701,6 +702,7 @@ func preserveBrowserProtectedConfig(cfg, protected appconfig.Config) appconfig.C
 	cfg.SendUpdates.Command = protected.SendUpdates.Command
 	cfg.SendUpdates.CaptureProductCreations = protected.SendUpdates.CaptureProductCreations
 	cfg.SendUpdates.CreationLink = protected.SendUpdates.CreationLink
+	cfg.SendUpdates.LifecycleStream = protected.SendUpdates.LifecycleStream
 	cfg.Edge.TargetURL = preserveBrowserURL(cfg.Edge.TargetURL, protected.Edge.TargetURL)
 	cfg.Edge.Token = protected.Edge.Token
 	cfg.Extra = protected.Extra
@@ -927,6 +929,9 @@ func validateRuntimeConfigTransition(previous, current appconfig.Config, hadPrev
 	if hadPrevious && (creationLinkEnabled(previous.SendUpdates) || creationLinkEnabled(current.SendUpdates)) &&
 		sourceDeliveryDestinationKey(previous) != sourceDeliveryDestinationKey(current) {
 		return fmt.Errorf("creation link enrollment or protected delivery destination requires a restart")
+	}
+	if hadPrevious && !sameCreationStreamConfig(previous.SendUpdates.LifecycleStream, current.SendUpdates.LifecycleStream) {
+		return fmt.Errorf("product creation stream enrollment requires a restart")
 	}
 	return nil
 }
@@ -1821,7 +1826,7 @@ func (s *Server) appMetadata() map[string]interface{} {
 			"categories":                 products,
 			"record_hashes":              s.Config().Canonical.HashesEnabled(),
 			"websocket_viewer":           true,
-			"websocket_product_creation": false,
+			"websocket_product_creation": s.creationStreamAvailable(),
 		},
 		"config_path": "",
 	}
@@ -2396,8 +2401,7 @@ func (s *Server) handleFavicon(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, "favicon.ico", time.Time{}, bytes.NewReader(web.FaviconICO))
 }
 
-// Reserved for the protected lifecycle transport. Do not select this protocol
-// until it can be authenticated and served without viewer snapshots or commands.
+// Protected lifecycle and viewer share the route but never a data path.
 const productLifecycleWebSocketProtocol = "patris.lifecycle"
 
 func requestsProductLifecycleWebSocket(r *http.Request) bool {
@@ -2414,12 +2418,7 @@ func requestsProductLifecycleWebSocket(r *http.Request) bool {
 // handleWebSocket handles WebSocket connections.
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if requestsProductLifecycleWebSocket(r) {
-		// Viewer initial.added can contain the whole catalog. Reject before
-		// upgrade: a lifecycle client did not request that projection.
-		w.Header().Set("Cache-Control", "no-store")
-		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]string{
-			"error": "product_creation_stream_unavailable",
-		})
+		s.handleCreationStreamWebSocket(w, r)
 		return
 	}
 	conn, err := s.upgrader.Upgrade(w, r, nil)

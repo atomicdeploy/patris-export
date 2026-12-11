@@ -82,6 +82,8 @@ type sourceDeliveryOutbox struct {
 	lifecycleWake           chan struct{}
 	lifecycleInFlight       bool
 	protectedInFlight       bool
+	streamWake              chan struct{}
+	streamConnected         bool
 }
 
 func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox, error) {
@@ -92,7 +94,14 @@ func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox
 			if err != nil {
 				return nil, err
 			}
-			return newSourceDeliveryOutboxWithLifecycle(server, path, &sourceLifecycleBinding{scope: runtime.scope, native: runtime})
+			stream, err := protectedCreationStreamConfig(cfg)
+			if err != nil {
+				return nil, err
+			}
+			return newSourceDeliveryOutboxWithLifecycle(server, path, &sourceLifecycleBinding{scope: runtime.scope, native: runtime, stream: stream})
+		}
+		if lifecycleStreamEnabled(cfg.SendUpdates) {
+			return nil, errSourceProductLifecycleScope
 		}
 	}
 	return newSourceDeliveryOutboxWithLifecycle(server, path, nil)
@@ -135,6 +144,9 @@ func newSourceDeliveryOutboxWithLifecycle(server *Server, path string, binding *
 		}
 		if binding != nil && binding.native == nil {
 			outbox.lifecycleWake = make(chan struct{}, 1)
+		}
+		if binding != nil && binding.stream != nil {
+			outbox.streamWake = make(chan struct{}, 1)
 		}
 	}
 	if err := outbox.migrateTransmittedContracts(cfg); err != nil {
@@ -305,6 +317,7 @@ func (outbox *sourceDeliveryOutbox) captureProductObservationLocked(cfg appconfi
 	}
 	if journal.captured > before {
 		outbox.signalProductLifecycle()
+		outbox.signalCreationStream()
 	}
 	return nil
 }

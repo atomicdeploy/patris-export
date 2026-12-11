@@ -1,0 +1,267 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+
+	"github.com/atomicdeploy/patris-export/pkg/appconfig"
+	"github.com/atomicdeploy/patris-export/pkg/updateout"
+)
+
+const sourceCreationStreamSchema = "patris.product-creation-stream.v1"
+
+type sourceCreationStreamConfig struct {
+	consumerID string
+	tokenEnv   string
+}
+
+func lifecycleStreamEnabled(cfg updateout.Config) bool {
+	return cfg.LifecycleStream != nil && cfg.LifecycleStream.Enabled
+}
+
+func sameCreationStreamConfig(left, right *updateout.LifecycleStreamConfig) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return *left == *right
+}
+
+func protectedCreationStreamConfig(cfg appconfig.Config) (*sourceCreationStreamConfig, error) {
+	delivery := updateout.Normalize(cfg.SendUpdates)
+	if !lifecycleStreamEnabled(delivery) {
+		return nil, nil
+	}
+	stream := delivery.LifecycleStream
+	if !creationLinkEnabled(delivery) || !validLifecycleText(stream.ConsumerID) || !portableEnvironmentReference(stream.TokenEnv) ||
+		strings.EqualFold(stream.TokenEnv, delivery.ProductSyncSecretEnv) ||
+		strings.EqualFold(stream.TokenEnv, cfg.Canonical.Pricing.Digitalogic.BearerTokenEnv) {
+		return nil, errSourceProductLifecycleScope
+	}
+	config := &sourceCreationStreamConfig{consumerID: stream.ConsumerID, tokenEnv: stream.TokenEnv}
+	source, owner, ok := protectedCreationLinkCredentials(cfg)
+	token := config.token()
+	if !ok || token == "" || secureTokenEqual(token, source) || secureTokenEqual(token, owner) {
+		return nil, errSourceProductLifecycleScope
+	}
+	return config, nil
+}
+
+func (config *sourceCreationStreamConfig) token() string {
+	token := os.Getenv(config.tokenEnv)
+	if len(token) < 32 || len(token) > 1024 {
+		return ""
+	}
+	for _, byteValue := range []byte(token) {
+		if byteValue < 33 || byteValue > 126 {
+			return ""
+		}
+	}
+	return token
+}
+
+// This state is part of the same atomic journal commit as the first capture.
+// The one offered frame is reserved BEFORE any network write. Restart can
+// reconcile that exact reservation, never build a new admission from it.
+type sourceCreationStreamState struct {
+	ConsumerID      string                   `json:"consumer_id"`
+	Tail            uint64                   `json:"last_sequence"`
+	Acked           uint64                   `json:"acknowledged_sequence"`
+	OfferedFrameSHA string                   `json:"offered_frame_sha256,omitempty"`
+	LastReceipt     *sourceCreationStreamAck `json:"last_receipt,omitempty"`
+}
+
+type sourceCreationStreamAck struct {
+	Schema         string `json:"schema"`
+	Type           string `json:"type"`
+	Cursor         uint64 `json:"cursor,string"`
+	EventID        string `json:"event_id"`
+	EventSHA       string `json:"event_sha256"`
+	FrameSHA       string `json:"frame_sha256"`
+	AdmissionState string `json:"admission_state"`
+}
+
+func (ack sourceCreationStreamAck) matches(record *sourceProductCreation, frameSHA string) bool {
+	return ack.Type == "ack" && ack.AdmissionState == "committed" && ack.matchesOffer(record, frameSHA)
+}
+
+func (ack sourceCreationStreamAck) matchesOffer(record *sourceProductCreation, frameSHA string) bool {
+	return record != nil && record.Delivery != nil &&
+		ack.Schema == sourceCreationStreamSchema &&
+		ack.Cursor != 0 && ack.Cursor == record.StreamSequence && ack.EventID == record.EventID &&
+		ack.EventSHA == record.Delivery.EventSHA256 && ack.FrameSHA == frameSHA &&
+		validDiscoveryDigest("sha256:"+ack.FrameSHA)
+}
+
+func validSourceCreationStream(state sourceProductCreationsState) bool {
+	stream := state.Stream
+	if stream == nil {
+		for _, record := range state.Seen {
+			if record != nil && record.StreamSequence != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	if state.Schema != sourceProductCreationLinkSchema || !validLifecycleText(stream.ConsumerID) ||
+		stream.Acked > stream.Tail || (stream.Acked == 0) != (stream.LastReceipt == nil) ||
+		(stream.OfferedFrameSHA != "" && (stream.Acked == stream.Tail || !validDiscoveryDigest("sha256:"+stream.OfferedFrameSHA))) {
+		return false
+	}
+	ordinals := make(map[uint64]bool)
+	lastMatched := stream.LastReceipt == nil
+	for _, record := range state.Seen {
+		if record == nil {
+			continue
+		}
+		if record.StreamSequence == 0 || record.StreamSequence > stream.Tail || ordinals[record.StreamSequence] {
+			return false
+		}
+		ordinals[record.StreamSequence] = true
+		if record.StreamSequence == stream.Acked {
+			lastMatched = stream.LastReceipt.matches(record, stream.LastReceipt.FrameSHA)
+		}
+	}
+	return lastMatched && uint64(len(ordinals)) == stream.Tail
+}
+
+func (state sourceProductCreationsState) streamRecord(sequence uint64) (string, *sourceProductCreation) {
+	for code, record := range state.Seen {
+		if record != nil && record.StreamSequence == sequence {
+			return code, record
+		}
+	}
+	return "", nil
+}
+
+type sourceCreationStreamFrame struct {
+	Schema     string                     `json:"schema"`
+	Type       string                     `json:"type"`
+	Cursor     uint64                     `json:"cursor,string"`
+	Original   sourceLifecycleRequest     `json:"original"`
+	Capture    sourceCreationLinkCapture  `json:"capture"`
+	RecordHash string                     `json:"record_hash"`
+	Product    *sourceCreationPublicFacts `json:"product"`
+}
+
+type sourceCreationStreamStatus struct {
+	Schema   string `json:"schema"`
+	Type     string `json:"type"`
+	Cursor   uint64 `json:"cursor,string"`
+	EventID  string `json:"event_id"`
+	EventSHA string `json:"event_sha256"`
+	FrameSHA string `json:"frame_sha256"`
+}
+
+func (outbox *sourceDeliveryOutbox) signalCreationStream() {
+	select {
+	case outbox.streamWake <- struct{}{}:
+	default:
+	}
+}
+
+func (outbox *sourceDeliveryOutbox) creationStreamLocked() (*sourceProductCreations, bool) {
+	journal := outbox.productCreations
+	return journal, outbox.streamWake != nil && journal != nil && journal.lifecycle != nil &&
+		journal.lifecycle.stream != nil && journal.state.Stream != nil
+}
+
+func sourceCreationFrameBytes(code string, record *sourceProductCreation) ([]byte, error) {
+	item := sourceCreationLinkForRecord(code, record)
+	facts, valid := decodeSourceCreationPublicFacts(record.Witness.PublicFactsJSON)
+	if !valid {
+		return nil, errSourceProductLifecycleScope
+	}
+	raw, err := json.Marshal(sourceCreationStreamFrame{sourceCreationStreamSchema, "creation", record.StreamSequence, item.Event, item.Capture, item.RecordHash, facts})
+	if err != nil || len(raw) > 32<<10 {
+		return nil, errSourceProductLifecycleScope
+	}
+	return raw, nil
+}
+
+// The socket loop calls this once for the current cursor. Reconnect starts
+// with the selector, not another admission or an implicit frame replay.
+func (outbox *sourceDeliveryOutbox) nextCreationStreamFrame() (raw []byte, receiptOnly bool, err error) {
+	outbox.mu.Lock()
+	defer outbox.mu.Unlock()
+	journal, ok := outbox.creationStreamLocked()
+	if !ok {
+		return nil, false, errSourceProductLifecycleScope
+	}
+	stream := journal.state.Stream
+	if stream.Acked == stream.Tail {
+		return nil, false, nil
+	}
+	code, record := journal.state.streamRecord(stream.Acked + 1)
+	if record == nil || record.Delivery == nil || record.Witness == nil {
+		return nil, false, errSourceProductLifecycleScope
+	}
+	if stream.OfferedFrameSHA != "" {
+		raw, err := json.Marshal(sourceCreationStreamStatus{sourceCreationStreamSchema, "receipt_required", record.StreamSequence,
+			record.EventID, record.Delivery.EventSHA256, stream.OfferedFrameSHA})
+		return raw, true, err
+	}
+	raw, err = sourceCreationFrameBytes(code, record)
+	if err != nil {
+		return nil, false, err
+	}
+	candidate := journal.state
+	updated := *stream
+	updated.OfferedFrameSHA = lifecycleHash(raw)
+	candidate.Stream = &updated
+	if err := journal.persist(candidate); err != nil {
+		return nil, false, err
+	}
+	return raw, false, nil
+}
+
+var errSourceCreationStreamAck = errors.New("product_creation_stream_receipt_mismatch")
+
+// Resume is a bounded read of the one reserved frame, not another delivery
+// reservation or an effect. Only the authenticated subscriber that owns
+// serialized broker intake may attest exact native absence; a lost/generic
+// response is not that proof. Byte equality is enforced across upgrades.
+func (outbox *sourceDeliveryOutbox) resumeCreationStreamFrame(proof sourceCreationStreamAck) ([]byte, error) {
+	outbox.mu.Lock()
+	defer outbox.mu.Unlock()
+	journal, ok := outbox.creationStreamLocked()
+	if !ok {
+		return nil, errSourceProductLifecycleScope
+	}
+	stream := journal.state.Stream
+	if proof.Type != "resume" || proof.AdmissionState != "absent" || stream.OfferedFrameSHA == "" || proof.Cursor != stream.Acked+1 {
+		return nil, errSourceCreationStreamAck
+	}
+	code, record := journal.state.streamRecord(proof.Cursor)
+	if !proof.matchesOffer(record, stream.OfferedFrameSHA) || record.Witness == nil {
+		return nil, errSourceCreationStreamAck
+	}
+	raw, err := sourceCreationFrameBytes(code, record)
+	if err != nil || !secureTokenEqual(lifecycleHash(raw), stream.OfferedFrameSHA) {
+		return nil, errSourceCreationStreamAck
+	}
+	return raw, nil
+}
+
+func (outbox *sourceDeliveryOutbox) acknowledgeCreationStream(ack sourceCreationStreamAck) error {
+	outbox.mu.Lock()
+	defer outbox.mu.Unlock()
+	journal, ok := outbox.creationStreamLocked()
+	if !ok {
+		return errSourceProductLifecycleScope
+	}
+	stream := journal.state.Stream
+	if stream.OfferedFrameSHA == "" || ack.Cursor != stream.Acked+1 {
+		return errSourceCreationStreamAck
+	}
+	_, record := journal.state.streamRecord(ack.Cursor)
+	if !ack.matches(record, stream.OfferedFrameSHA) {
+		return errSourceCreationStreamAck
+	}
+	candidate := journal.state
+	updated := *stream
+	updated.Acked, updated.OfferedFrameSHA, updated.LastReceipt = ack.Cursor, "", &ack
+	candidate.Stream = &updated
+	return journal.persist(candidate)
+}

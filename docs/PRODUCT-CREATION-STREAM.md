@@ -1,0 +1,116 @@
+# Direct product-creation WebSocket stream
+
+The existing `GET /ws` route has two distinct uses. A normal viewer connection
+receives the current dataset and differences for display. A successful
+negotiation of the exact **`patris.lifecycle`** WebSocket subprotocol exposes
+only genuine first-capture entries from the V4 journal, in durable sequence
+order. It never emits viewer rows, changes, categories, or history. It is not
+the outgoing WordPress command WebSocket.
+
+The direct Office adapter can take custody and queue a first notification
+before the corresponding product reaches WooCommerce. The ordinary catalog
+outbox and WordPress's protected creation-link transport are unchanged.
+An independent, original-event-bound Woo commit can then authorize an edit
+to the existing Telegram message; it must not authorize a second send.
+This project does not send Telegram messages or assert provider delivery.
+
+## Enable intentionally
+
+This feature defaults to **off**. Alongside the existing protected
+[V4 creation-link enrollment](PRODUCT-CREATION-CAPTURE.md), add these members
+of `send_updates` in the protected server configuration:
+
+```json
+{
+  "lifecycle_stream": {
+    "enabled": true,
+    "consumer_id": "example-office-broker",
+    "token_env": "PATRIS_LIFECYCLE_STREAM_TOKEN"
+  }
+}
+```
+
+Set the named dedicated machine bearer in the protected launch environment
+on the producer and its sole consumer. Use an independently generated
+high-entropy value of at least 32 printable ASCII characters. Do not copy
+catalog/source-write or owner-read credentials, a WordPress signing key,
+an n8n broker credential or a provider token into this field. Do not put
+the value in config JSON, query parameters, logs, or shell history. Configure
+the consumer for the exact expected source ID, dataset and consumer ID.
+
+Start with the exact enrolled full baseline and a **new** V4 creation
+journal. Enabling this stream on an existing non-stream journal refuses
+startup without rewriting it or replaying its entries. A configuration
+change requires restart. A restart of the already enrolled stream must
+use the same journal, consumer ID and V4 scope. Preserve the journal and
+its custody on rollback; older capture binaries do not understand the
+extra stream state. If stream serving is disabled on a compatible binary
+while V4 capture continues, ordinals are still retained for that enrollment.
+
+Use WSS with normal certificate and peer verification, or use the loopback
+socket through an existing authenticated encrypted tunnel/relay that connects
+from loopback. A plaintext direct LAN connection and spoofed forwarding
+headers are not accepted. Do not publish a raw viewer socket as a machine
+feed or use a DHCP lease as permanent server identity. Verify the stream
+capability on the intended running binary and require the selected subprotocol
+before consuming data: an older build can ignore an unknown protocol.
+
+## Wire contract
+
+Client offers `Sec-WebSocket-Protocol: patris.lifecycle` and sends
+`Authorization: Bearer <dedicated token>` in the HTTP upgrade. The URL must
+not have a query string, and browser Origin is not accepted. Before a silent
+baseline/qualified config, production returns HTTP 503; an incompatible
+transport is 403, missing or invalid bearer is 401, and a second subscriber is
+409. These failures never fall back to the viewer. Selected subprotocol must
+be `patris.lifecycle` on HTTP 101. Discovery through `GET /api/app` is a
+boolean capability hint, not authentication.
+
+All application messages are UTF-8 JSON text objects with
+`schema: "patris.product-creation-stream.v1"`. Cursor fields are decimal
+strings and are server-owned. The client must first send a `subscribe` with
+exactly `schema`, `type`, `consumer_id`, `source_id`, and `dataset`.
+The server validates the three scope values before offering a result.
+
+| Type | Direction | Other fields / meaning |
+|---|---|---|
+| `hello` | Server | `consumer_id`, `source_id`, `dataset`, `cursor` (last durable ACK, or `"0"`), optional `last_receipt` (the stored ACK object). Does not contain a snapshot. |
+| `creation` | Server | `cursor`; `original` with the exact four existing admission keys (`schema`, `event_id`, `event_sha256`, `event_base64`); `capture` with `snapshot_id`, `source_revision`, `generated_at`; `record_hash`; `product` with only the captured optional `title`, `unit`, and `weight`. The source and exact Product Code remain in the original event, with leading zeros unchanged. |
+| `receipt_required` | Server | `cursor`, `event_id`, `event_sha256`, `frame_sha256`. For an unresolved original offer after reconnect, never includes the original bytes. |
+| `ack` | Client | Exactly `schema`, `type`, `cursor`, `event_id`, `event_sha256`, `frame_sha256`, and `admission_state: "committed"`. An ACK must come from the enrolled consumer's committed intake record, not from socket receipt, RAM, or a provider fallback. |
+| `resume` | Client | Only in response to `receipt_required`: same exact seven keys as ACK, with `type: "resume"` and `admission_state: "absent"`. The enrolled broker must prove exact absence in its authoritative intake with no in-flight commit. The server may return the same hash-matching bytes once per connection, for this cursor only, without modifying its reservation. |
+| `acknowledged` | Server | `cursor`, `frame_sha256`. Confirms the producer persisted the ACK. If this response is lost, the next `hello` reports durable progress. |
+
+`event_sha256` hashes the decoded original bytes; `frame_sha256` hashes the
+exact received `creation` text bytes (before JSON parsing or re-encoding).
+Both are bare lowercase SHA-256 hex. The catalog capture digests keep their
+existing `sha256:` prefix. Limit incoming control messages to 4 KiB and
+outgoing creation frames to 32 KiB. Respond to normal WebSocket ping frames.
+The first-frame timeout is 5 seconds; an idle subscriber must stay connected
+to receive future observations. A malformed or mismatched command closes
+the socket, not the viewer or catalog service.
+
+## Delivery and recovery
+
+- The initial watcher baseline only seeds existing identities. A subsequent
+  genuine observation atomically retains exact event bytes, first facts, and
+  an ordinal; codes discovered in the same observation are ordered bytewise.
+  Update, delete, reappear, manual refresh and old protected rows do not gain
+  new ordinals. Later catalog coalescing cannot replace a captured event.
+- One offer is persisted before I/O. The consumer must deduplicate via its
+  existing durable intake on exact origin, event ID, original-byte hash and
+  frame hash; return an ACK only when that record commits. Provider execution
+  and evidence belong to the existing separate effect receipt.
+- A reconnect or producer restart first gets a receipt selector only.
+  Look up the exact original ID/hash and frame hash in the broker's
+  authenticated, serialized intake. If committed, ACK without rereading
+  the frame. Only positive exact absence, with no pending admission, allows
+  the bounded read of the never-acquired bytes; this covers a crash after
+  reservation but before the consumer could receive the frame. A generic
+  HTTP error, lost response or provider timeout cannot show absence. Unknown
+  stays held; do not skip a cursor, resend a provider effect, or clear
+  the consumer state or producer journal as recovery.
+- A release is accepted only after the actual source, private subscriber
+  and existing notification path prove one genuine future event causes one
+  send and, after authoritative Woo commit, one edit to the same bot/chat/
+  message ID. A socket ACK alone proves neither effect.

@@ -34,12 +34,12 @@ private viewer boundary; do not route its bulk payload to n8n or notifications.
 
 In `/api/app`, `capabilities.websocket_viewer` describes this stream and
 `capabilities.websocket_product_creation` is `false` until a protected
-lifecycle binding is installed. A handshake offering the reserved
-`patris.lifecycle` subprotocol fails with HTTP `503` and JSON
+lifecycle binding is installed and silently seeded. While unavailable, a
+handshake offering `patris.lifecycle` fails with HTTP `503` and JSON
 `{"error":"product_creation_stream_unavailable"}`. It never falls back to
-the viewer or sends a snapshot. Older builds may silently fall back; a
-missing capability is not support. See [product creation capture](../PRODUCT-CREATION-CAPTURE.md)
-for the separate durable identity and receipt requirements.
+the viewer or sends a snapshot. Older builds may silently fall back; a missing
+capability is not support. See [the protected machine stream](../PRODUCT-CREATION-STREAM.md)
+for the separate authentication, frames, and receipt requirements.
 
 PowerShell:
 

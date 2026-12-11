@@ -28,14 +28,16 @@ const (
 	lifecycleExchangeTimeout  = 5 * time.Second
 )
 
-// sourceLifecycleBinding is supplied only by the existing authorized WP
-// transport. No broker URL, credential, or provider destination exists here.
+// sourceLifecycleBinding owns the existing authenticated catalog/WordPress
+// exchange and optional direct read of first-capture evidence. It does not
+// own a broker URL or a provider destination.
 type sourceLifecycleBinding struct {
 	scope        string
 	channels     []string
 	exchange     func(context.Context, sourceLifecycleOperation, []byte) (sourceLifecycleReply, error)
 	creationLink func(context.Context, sourceLifecycleOperation, []byte, sourceCreationLinkAdmission) (sourceLifecycleReply, error)
 	native       *protectedCreationLinkRuntime
+	stream       *sourceCreationStreamConfig
 }
 
 type sourceLifecycleOperation string
@@ -67,7 +69,8 @@ func (proof *sourceLifecycleAbsence) matches(scope string, record *sourceProduct
 func (binding *sourceLifecycleBinding) valid() bool {
 	hasLegacyExchange := (binding.exchange != nil) != (binding.creationLink != nil)
 	hasNativeExchange := binding.native != nil && binding.exchange == nil && binding.creationLink == nil
-	return (hasNativeExchange || (binding.native == nil && hasLegacyExchange)) && validLifecycleText(binding.scope) && validLifecycleChannels(binding.channels)
+	return (hasNativeExchange || (binding.native == nil && hasLegacyExchange)) && validLifecycleText(binding.scope) && validLifecycleChannels(binding.channels) &&
+		(binding.stream == nil || hasNativeExchange)
 }
 
 func (binding *sourceLifecycleBinding) journalSchema() string {
