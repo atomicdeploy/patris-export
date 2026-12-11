@@ -349,3 +349,97 @@ func TestCreationStreamValidationAndFailedAtomicReservation(t *testing.T) {
 		t.Fatalf("different consumer replaced the journal epoch: %v", err)
 	}
 }
+
+func TestCreationStreamTelegramGrantIsExplicitAndImmutable(t *testing.T) {
+	for _, telegram := range []bool{false, true} {
+		name := "notifications-off"
+		if telegram {
+			name = "telegram-opt-in"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, path, _, baseline, start := creationStreamFixture(t)
+			cfg := s.Config()
+			cfg.SendUpdates.LifecycleStream.NotifyTelegram = telegram
+			if err := s.config.Replace(cfg); err != nil {
+				t.Fatal(err)
+			}
+			// Exercise the exact production constructor before baseline/capture.
+			outbox, err := newSourceDeliveryOutbox(s, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			observeCreationStreamFixture(t, outbox, cfg, baseline, start)
+			if outbox.productCreations.state.Stream.TelegramGranted != telegram || outbox.productCreations.state.Stream.Tail != 0 {
+				t.Fatal("baseline did not pin the explicit grant silently")
+			}
+			current := ackSnapshotAt(t, append(baseline.Products, canonical.Product{ProductCode: lifecycleFixtureCode}), cfg.Canonical.SourceID, start.Add(time.Second))
+			observeCreationStreamFixture(t, outbox, cfg, current, start.Add(time.Second))
+			raw, receiptOnly, err := outbox.nextCreationStreamFrame()
+			var offer sourceCreationStreamFrame
+			var event sourceLifecycleEvent
+			if err != nil || receiptOnly || json.Unmarshal(raw, &offer) != nil ||
+				json.Unmarshal(offer.Original.EventBytes, &event) != nil ||
+				!creationStreamChannelsMatch(event.Channels, telegram) || event.Channels == nil ||
+				event.EventID != lifecycleFixtureID || offer.Original.EventSHA256 != lifecycleHash(offer.Original.EventBytes) {
+				t.Fatalf("unexpected immutable direct creation: %s (%v)", raw, err)
+			}
+			journal := outbox.productCreations.path
+			original, err := os.ReadFile(journal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			restarted, err := newSourceDeliveryOutbox(s, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recovered := restarted.productCreations.state.Seen[lifecycleFixtureCode]
+			if !bytes.Equal(recovered.Delivery.EventBytes, offer.Original.EventBytes) {
+				t.Fatal("restart rewrote original event bytes")
+			}
+			changed := s.Config()
+			changed.SendUpdates.LifecycleStream.NotifyTelegram = !telegram
+			if err := validateRuntimeConfigTransition(cfg, changed, true); err == nil {
+				t.Fatal("hot reload changed the channel policy")
+			}
+			if err := s.config.Replace(changed); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := newSourceDeliveryOutbox(s, path); !errors.Is(err, errSourceProductLifecycleScope) {
+				t.Fatalf("different grant took existing epoch custody: %v", err)
+			}
+			if telegram {
+				changed.SendUpdates.LifecycleStream = nil
+				if err := s.config.Replace(changed); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := newSourceDeliveryOutbox(s, path); !errors.Is(err, errSourceProductLifecycleScope) {
+					t.Fatalf("granted epoch fell back to silent capture: %v", err)
+				}
+			}
+			if after, err := os.ReadFile(journal); err != nil || !bytes.Equal(after, original) {
+				t.Fatal("rejected enrollment rewrote the prior event or receipt")
+			}
+		})
+	}
+}
+
+func TestCreationStreamTelegramGrantRequiresProtectedStream(t *testing.T) {
+	s, path, _, _, _ := creationStreamFixture(t)
+	for _, hasCreationLink := range []bool{true, false} {
+		cfg := s.Config()
+		if !hasCreationLink {
+			cfg.SendUpdates.CreationLink = nil
+		}
+		cfg.SendUpdates.LifecycleStream.Enabled = false
+		cfg.SendUpdates.LifecycleStream.NotifyTelegram = true
+		if err := s.config.Replace(cfg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := newSourceDeliveryOutbox(s, path); !errors.Is(err, errSourceProductLifecycleScope) {
+			t.Fatalf("notification grant without an active protected stream was accepted: %v", err)
+		}
+	}
+	if _, err := os.Stat(path + ".product-creations.json"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("rejected deployment created a journal")
+	}
+}

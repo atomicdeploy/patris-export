@@ -13,12 +13,24 @@ import (
 const sourceCreationStreamSchema = "patris.product-creation-stream.v1"
 
 type sourceCreationStreamConfig struct {
-	consumerID string
-	tokenEnv   string
+	consumerID     string
+	tokenEnv       string
+	notifyTelegram bool
 }
 
 func lifecycleStreamEnabled(cfg updateout.Config) bool {
 	return cfg.LifecycleStream != nil && cfg.LifecycleStream.Enabled
+}
+
+func lifecycleStreamTelegramRequested(cfg updateout.Config) bool {
+	return cfg.LifecycleStream != nil && cfg.LifecycleStream.NotifyTelegram
+}
+
+func creationStreamChannelsMatch(channels []string, telegram bool) bool {
+	if telegram {
+		return len(channels) == 1 && channels[0] == "telegram"
+	}
+	return len(channels) == 0
 }
 
 func sameCreationStreamConfig(left, right *updateout.LifecycleStreamConfig) bool {
@@ -31,6 +43,9 @@ func sameCreationStreamConfig(left, right *updateout.LifecycleStreamConfig) bool
 func protectedCreationStreamConfig(cfg appconfig.Config) (*sourceCreationStreamConfig, error) {
 	delivery := updateout.Normalize(cfg.SendUpdates)
 	if !lifecycleStreamEnabled(delivery) {
+		if lifecycleStreamTelegramRequested(delivery) {
+			return nil, errSourceProductLifecycleScope
+		}
 		return nil, nil
 	}
 	stream := delivery.LifecycleStream
@@ -39,7 +54,7 @@ func protectedCreationStreamConfig(cfg appconfig.Config) (*sourceCreationStreamC
 		strings.EqualFold(stream.TokenEnv, cfg.Canonical.Pricing.Digitalogic.BearerTokenEnv) {
 		return nil, errSourceProductLifecycleScope
 	}
-	config := &sourceCreationStreamConfig{consumerID: stream.ConsumerID, tokenEnv: stream.TokenEnv}
+	config := &sourceCreationStreamConfig{consumerID: stream.ConsumerID, tokenEnv: stream.TokenEnv, notifyTelegram: stream.NotifyTelegram}
 	source, owner, ok := protectedCreationLinkCredentials(cfg)
 	token := config.token()
 	if !ok || token == "" || secureTokenEqual(token, source) || secureTokenEqual(token, owner) {
@@ -66,6 +81,7 @@ func (config *sourceCreationStreamConfig) token() string {
 // reconcile that exact reservation, never build a new admission from it.
 type sourceCreationStreamState struct {
 	ConsumerID      string                   `json:"consumer_id"`
+	TelegramGranted bool                     `json:"telegram_granted,omitempty"`
 	Tail            uint64                   `json:"last_sequence"`
 	Acked           uint64                   `json:"acknowledged_sequence"`
 	OfferedFrameSHA string                   `json:"offered_frame_sha256,omitempty"`

@@ -98,9 +98,13 @@ func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox
 			if err != nil {
 				return nil, err
 			}
-			return newSourceDeliveryOutboxWithLifecycle(server, path, &sourceLifecycleBinding{scope: runtime.scope, native: runtime, stream: stream})
+			binding := &sourceLifecycleBinding{scope: runtime.scope, native: runtime, stream: stream}
+			if stream != nil && stream.notifyTelegram {
+				binding.channels = []string{"telegram"}
+			}
+			return newSourceDeliveryOutboxWithLifecycle(server, path, binding)
 		}
-		if lifecycleStreamEnabled(cfg.SendUpdates) {
+		if lifecycleStreamEnabled(cfg.SendUpdates) || lifecycleStreamTelegramRequested(cfg.SendUpdates) {
 			return nil, errSourceProductLifecycleScope
 		}
 	}

@@ -25,7 +25,8 @@ of `send_updates` in the protected server configuration:
   "lifecycle_stream": {
     "enabled": true,
     "consumer_id": "example-office-broker",
-    "token_env": "PATRIS_LIFECYCLE_STREAM_TOKEN"
+    "token_env": "PATRIS_LIFECYCLE_STREAM_TOKEN",
+    "notify_telegram": false
   }
 }
 ```
@@ -38,14 +39,28 @@ an n8n broker credential or a provider token into this field. Do not put
 the value in config JSON, query parameters, logs, or shell history. Configure
 the consumer for the exact expected source ID, dataset and consumer ID.
 
+Set `notify_telegram: true` only for an explicitly authorized Telegram
+enrollment, **before the first capture and when the protected stream is
+enabled**. This inserts exactly `"telegram"` in the immutable event's existing
+`notify_channels` array. The default array is still empty: a valid stream
+may serve evidence without requesting a notification. This flag grants no
+provider or recipient identity and never bypasses the consumer's independently
+approved destination/purpose or durable notification receipts.
+
 Start with the exact enrolled full baseline and a **new** V4 creation
 journal. Enabling this stream on an existing non-stream journal refuses
 startup without rewriting it or replaying its entries. A configuration
 change requires restart. A restart of the already enrolled stream must
-use the same journal, consumer ID and V4 scope. Preserve the journal and
+use the same journal, consumer ID, V4 scope and channel grant. An existing
+no-notification epoch cannot be upgraded in place and previous event bytes
+cannot be granted retroactively. Preserve the journal and
 its custody on rollback; older capture binaries do not understand the
-extra stream state. If stream serving is disabled on a compatible binary
-while V4 capture continues, ordinals are still retained for that enrollment.
+extra stream state. For a no-notification epoch, if stream serving is
+disabled on a compatible binary while V4 capture continues, ordinals are
+still retained. Do not pause a Telegram-granted epoch by changing its source
+policy: the same journal refuses startup under a different grant or without
+its stream binding. Pause the subscriber at its managed boundary instead;
+pending source evidence and confirmed receipts remain intact.
 
 Use WSS with normal certificate and peer verification, or use the loopback
 socket through an existing authenticated encrypted tunnel/relay that connects

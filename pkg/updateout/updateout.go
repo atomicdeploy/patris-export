@@ -64,9 +64,10 @@ type CreationLinkBaseline struct {
 // V4 product-creation journal. TokenEnv is a dedicated server-local credential
 // reference, not a catalog, broker, provider or owner-read credential.
 type LifecycleStreamConfig struct {
-	Enabled    bool   `json:"enabled" yaml:"enabled" toml:"enabled"`
-	ConsumerID string `json:"consumer_id" yaml:"consumer_id" toml:"consumer_id"`
-	TokenEnv   string `json:"token_env" yaml:"token_env" toml:"token_env"`
+	Enabled        bool   `json:"enabled" yaml:"enabled" toml:"enabled"`
+	ConsumerID     string `json:"consumer_id" yaml:"consumer_id" toml:"consumer_id"`
+	TokenEnv       string `json:"token_env" yaml:"token_env" toml:"token_env"`
+	NotifyTelegram bool   `json:"notify_telegram,omitempty" yaml:"notify_telegram,omitempty" toml:"notify_telegram,omitempty"`
 }
 
 // ProductSyncSecretHeader is the single reserved machine-credential header
