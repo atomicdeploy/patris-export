@@ -55,8 +55,13 @@ public static class ReverseSshCustodyProbe {
         if (args.Length != 2) return 2;
         if (args[0] == "child") {
             bool inherited = !String.IsNullOrEmpty(Environment.GetEnvironmentVariable("PATRIS_FIXTURE_OFFICE_TOKEN"));
+            string programData = Environment.GetEnvironmentVariable("ProgramData");
+            bool systemDataMatched = !String.IsNullOrEmpty(programData) &&
+                String.Equals(programData, Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                    StringComparison.OrdinalIgnoreCase);
             int pid = System.Diagnostics.Process.GetCurrentProcess().Id;
-            Publish(args[1], "{\"containsSentinel\":" + (inherited ? "true" : "false") + ",\"pid\":" + pid + "}");
+            Publish(args[1], "{\"containsSentinel\":" + (inherited ? "true" : "false") +
+                ",\"systemDataMatched\":" + (systemDataMatched ? "true" : "false") + ",\"pid\":" + pid + "}");
             System.Threading.Thread.Sleep(30000);
             return 0;
         }
@@ -87,8 +92,9 @@ try {
     try {
         Wait-FixtureFile -Path $normalReceipt -Phase "normal child" -Exited { $normal.WaitForExit(0) }
         $captured = Get-Content -LiteralPath $normalReceipt -Raw | ConvertFrom-Json
-        if ($captured.containsSentinel -ne $false -or [int]$captured.pid -ne $normal.Id -or $normal.WaitForExit(0)) {
-            throw "Fixture observed unexpected process identity or secret inheritance."
+        if ($captured.containsSentinel -ne $false -or $captured.systemDataMatched -ne $true -or
+            [int]$captured.pid -ne $normal.Id -or $normal.WaitForExit(0)) {
+            throw "Fixture observed unexpected process identity or SSH environment custody."
         }
         $exactNormal = Get-Process -Id $normal.Id
         if ($exactNormal.StartTime.ToUniversalTime().Ticks -ne ([DateTimeOffset]::Parse($normal.StartUtc)).UtcTicks) {
