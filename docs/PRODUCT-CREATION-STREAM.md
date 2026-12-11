@@ -14,6 +14,16 @@ An independent, original-event-bound Woo commit can then authorize an edit
 to the existing Telegram message; it must not authorize a second send.
 This project does not send Telegram messages or assert provider delivery.
 
+For an already seeded `patris_inputs` epoch, the filesystem watcher can
+seal the first source row and offer it even while website pricing lookup
+is blocked. It uses only the locally read Patris rows and the exact durable
+source-mode proof from the native catalog head; it does not use a stale
+website projection as current. The first early capture durably retains that
+qualification for recovery if an uncertain catalog write later invalidates
+the current head. An unseeded journal or a known Go-priced input cannot use
+this path. Normal catalog publication still requires fresh authoritative
+pricing, and a later Woo marker must still match the exact original row hash.
+
 ## Enable intentionally
 
 This feature defaults to **off**. Alongside the existing protected
