@@ -10,6 +10,8 @@ param(
     [string]$Debounce = "500ms",
     [ValidatePattern('^[A-Za-z_][A-Za-z0-9_]*$')]
     [string[]]$ImportEnvironmentVariable = @(),
+    [ValidatePattern('^[A-Za-z_][A-Za-z0-9_]*$')]
+    [string[]]$ImportProtectedEnvironmentVariable = @(),
     [string[]]$ExtraArgs = @(),
     [switch]$Start,
     [switch]$RequireOwnedAction
@@ -676,6 +678,44 @@ function Stop-PatrisDeploymentProcess {
     }
 }
 
+function Assert-PatrisOfficeSshChildGone {
+    $officeReceipt = "$processStatePath.reverse-ssh.json"
+    $officeProfile = Join-Path $deployRoot "patris-reverse-ssh.json"
+    $forwards = @()
+    if (Test-Path -LiteralPath $officeProfile -PathType Leaf) {
+        $profile = Get-Content -LiteralPath $officeProfile -Raw | ConvertFrom-Json
+        if ($profile.enabled -isnot [bool]) { throw "Reverse SSH profile has an invalid enabled state." }
+        if ($profile.enabled) {
+            foreach ($port in @($profile.remote_port,$profile.local_port)) {
+                if (($port -isnot [int] -and $port -isnot [long]) -or $port -lt 1 -or $port -gt 65535) { throw "An SSH profile port is invalid." }
+            }
+            $forwards += "127.0.0.1:$($profile.remote_port):127.0.0.1:$($profile.local_port)"
+        }
+    }
+    if (Test-Path -LiteralPath $officeReceipt -PathType Leaf) {
+        $receipt = Get-Content -LiteralPath $officeReceipt -Raw | ConvertFrom-Json
+        if ($receipt.schema -cne "patris.loopback-reverse-ssh-process/v1" -or
+            $receipt.reverse -cnotmatch '^127[.]0[.]0[.]1:[0-9]{1,5}:127[.]0[.]0[.]1:[0-9]{1,5}$') {
+            throw "The reverse SSH receipt requires owner readback."
+        }
+        $forwards += [string]$receipt.reverse
+    }
+    if ($forwards.Count -eq 0) { return }
+
+    # Task Scheduler releases the launcher's non-inherited Job Object handle,
+    # which reaps its SSH child. Do not terminate an arbitrary ssh.exe by PID
+    # or by argument: a surviving matching forward is an unresolved blocker.
+    $pattern = "(?:" + (($forwards | Select-Object -Unique | ForEach-Object { [regex]::Escape($_) }) -join "|") + ')(?=\s|"|$)'
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $survivors = @(Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" |
+            Where-Object { $_.CommandLine -match $pattern })
+        if ($survivors.Count -eq 0) { return }
+        Start-Sleep -Milliseconds 250
+    } while ($wait.ElapsedMilliseconds -lt 6000)
+    throw "Reverse SSH child exit was not confirmed; no foreign process was stopped."
+}
+
 function Stop-PatrisTaskAndDeploymentProcess {
     param($Task)
 
@@ -687,19 +727,23 @@ function Stop-PatrisTaskAndDeploymentProcess {
     $afterStop = @(Get-PatrisTrackedDeploymentProcess)
     $identityCandidates = @($beforeStop + $afterStop)
     if ($identityCandidates.Count -eq 0) {
+        Assert-PatrisOfficeSshChildGone
         return @()
     }
     $managedProcesses = @(
         Merge-PatrisProcessIdentity -Identity $identityCandidates
     )
     Stop-PatrisDeploymentProcess -Identity $managedProcesses
+    Assert-PatrisOfficeSshChildGone
     return $managedProcesses
 }
 
 function New-PatrisTaskAction {
     $environmentNames = @($ImportEnvironmentVariable | Select-Object -Unique)
-    if ($environmentNames.Count -ne $ImportEnvironmentVariable.Count) {
-        throw "Imported environment variable names must be unique."
+    $protectedEnvironmentNames = @($ImportProtectedEnvironmentVariable | Select-Object -Unique)
+    if (@($environmentNames + $protectedEnvironmentNames | Sort-Object -Unique).Count -ne
+        ($ImportEnvironmentVariable.Count + $ImportProtectedEnvironmentVariable.Count)) {
+        throw "Imported environment names must be unique across both custody types."
     }
     $powershell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
     if (-not (Test-Path -LiteralPath $powershell -PathType Leaf)) {
@@ -727,6 +771,9 @@ function New-PatrisTaskAction {
     )
     if ($environmentNames.Count -gt 0) {
         $argumentParts += @("-EnvironmentVariableNames", ($environmentNames -join ","))
+    }
+    if ($protectedEnvironmentNames.Count -gt 0) {
+        $argumentParts += @("-ProtectedEnvironmentVariableNames", ($protectedEnvironmentNames -join ","))
     }
     if ($ExtraArgs.Count -gt 0) {
         $extraArgsJson = ConvertTo-Json -Compress -InputObject @($ExtraArgs)
@@ -842,6 +889,7 @@ switch ($Action) {
         if ($managedProcesses.Count -gt 0) {
             throw "A verified Patris Export child process exists outside the task state."
         }
+        Assert-PatrisOfficeSshChildGone
         $beforeStartInfo = Get-ScheduledTaskInfo -TaskName $TaskName -TaskPath $TaskPath
         Start-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
         [void](Wait-PatrisTaskStarted `
@@ -876,6 +924,7 @@ switch ($Action) {
             if ($RequireOwnedAction -and @(Get-PatrisTrackedDeploymentProcess).Count -gt 0) {
                 throw "A tracked Patris Export child process exists without the expected task."
             }
+            Assert-PatrisOfficeSshChildGone
             Write-Host "Scheduled task not installed: $TaskPath$TaskName"
             break
         }
