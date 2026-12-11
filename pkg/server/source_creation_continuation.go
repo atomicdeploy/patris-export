@@ -28,6 +28,7 @@ type sourceCreationContinuation struct {
 	Final           sourceDeliveryContractIdentity   `json:"final"`
 	Cursor          int                              `json:"cursor"`
 	FinalBodySHA256 string                           `json:"final_body_sha256"`
+	EditHolds       []sourceCreationEditHold         `json:"edit_holds,omitempty"`
 }
 
 type sourceCreationContinuationPart struct {
@@ -55,7 +56,7 @@ func continuationTime(identity sourceDeliveryContractIdentity) (time.Time, bool)
 
 func (plan *sourceCreationContinuation) valid(original *canonical.Envelope) bool {
 	if plan == nil || original == nil || plan.Schema != sourceCreationContinuationSchema || plan.Original != continuationIdentity(original) ||
-		len(plan.Parts) == 0 || len(plan.Parts) > creationLinkCatalogRowsMax || plan.Cursor < 0 || plan.Cursor > len(plan.Parts) || !plan.Final.Source.SameIdentity(original.Source) ||
+		(len(plan.Parts) == 0 && len(plan.EditHolds) == 0) || len(plan.Parts) > creationLinkCatalogRowsMax || plan.Cursor < 0 || plan.Cursor > len(plan.Parts) ||
 		plan.Prior.Source.ID != original.Source.ID || plan.Prior.Source.Dataset != original.Source.Dataset {
 		return false
 	}
@@ -66,12 +67,12 @@ func (plan *sourceCreationContinuation) valid(original *canonical.Envelope) bool
 	if err != nil || len(raw) > sourceCreationContinuationMaxBytes || !priorOK || !observedOK || !finalOK || !end.After(observed) || !validDiscoveryDigest(plan.FinalBodySHA256) {
 		return false
 	}
-	final, err := canonical.RetimeSnapshot(original, end)
+	final, err := plan.finalProjection(original, end)
 	if err != nil || continuationIdentity(final) != plan.Final {
 		return false
 	}
-	products := make(map[string]string, len(original.Products))
-	for _, row := range original.Products {
+	products := make(map[string]string, len(final.Products))
+	for _, row := range final.Products {
 		products[row.ProductCode] = row.RecordHash
 	}
 	lastCode := ""
@@ -99,14 +100,44 @@ func (plan *sourceCreationContinuation) valid(original *canonical.Envelope) bool
 	return true
 }
 
+func (plan *sourceCreationContinuation) finalProjection(original *canonical.Envelope, end time.Time) (*canonical.Envelope, error) {
+	target := original
+	if len(plan.EditHolds) != 0 {
+		codes := make([]string, len(plan.EditHolds))
+		hashes := make(map[string]string, len(original.Products))
+		for _, row := range original.Products {
+			hashes[row.ProductCode] = row.RecordHash
+		}
+		for i, hold := range plan.EditHolds {
+			if !validLifecycleText(hold.Code) || (i != 0 && codes[i-1] >= hold.Code) || !validDiscoveryDigest(hold.FirstRowHash) ||
+				hold.EventID != sourceProductCreationID(original.Source.ID, original.Source.Dataset, hold.Code) ||
+				hold.LatestRowHash != hashes[hold.Code] || hold.LatestRowHash == hold.FirstRowHash ||
+				(hold.LatestRowHash == "" && hold.Condition != "not_in_latest_product_rows") || (hold.LatestRowHash != "" && hold.Condition != "edited_before_anchor") {
+				return nil, errSourceProductLifecycleScope
+			}
+			codes[i] = hold.Code
+		}
+		var err error
+		target, err = canonical.QuarantineSnapshotProducts(original, codes)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return canonical.RetimeSnapshot(target, end)
+}
+
 // reserveCreationContinuationLocked seals a plan before network effects. The
 // prior raw source snapshot is mandatory and must match a positive receipt;
 // a guessed or repriced Woo state cannot supply cumulative revision inputs.
-// The caller remains responsible for proving that receipt is the authoritative
-// current high water for this sender. Only isolated fixtures call this stage.
+// The caller first proves authoritative current high water. It may supply a
+// newer genuine full observation to supersede only an unattempted active input.
 func (outbox *sourceDeliveryOutbox) reserveCreationContinuationLocked(cfg appconfig.Config, receipt sourceDeliveryReceiptProbe) (*sourceCreationContinuation, error) {
+	return outbox.reserveCreationContinuationInputLocked(cfg, receipt, outbox.state.Active)
+}
+
+func (outbox *sourceDeliveryOutbox) reserveCreationContinuationInputLocked(cfg appconfig.Config, receipt sourceDeliveryReceiptProbe, observed *sourceDeliveryOutboxEntry) (*sourceCreationContinuation, error) {
 	active, journal := outbox.state.Active, outbox.productCreations
-	if active == nil || journal == nil || journal.lifecycle == nil || journal.lifecycle.native == nil || active.CreationContinuation != nil ||
+	if active == nil || observed == nil || (observed != active && observed != outbox.state.Latest) || journal == nil || journal.lifecycle == nil || journal.lifecycle.native == nil || active.CreationContinuation != nil ||
 		active.Attempts != 0 || active.OutcomeUnknown || active.State != "pending" || outbox.state.DestinationKey != sourceDeliveryDestinationKey(cfg) ||
 		receipt.Status != sourceDeliveryReceiptApplied || receipt.PendingProducts != 0 || receipt.DeferredProducts != 0 {
 		return nil, errSourceProductLifecycleScope
@@ -119,8 +150,8 @@ func (outbox *sourceDeliveryOutbox) reserveCreationContinuationLocked(cfg appcon
 	if validateSourceDeliveryReceiptProbe(receipt, &canonical.Envelope{EventID: priorInput.EventID, GeneratedAt: priorInput.GeneratedAt, Source: priorInput.Source}) != nil {
 		return nil, errSourceProductLifecycleScope
 	}
-	original := active.Event.SnapshotContract
-	selected := sourceDeliveryEntryContract(active)
+	original := observed.Event.SnapshotContract
+	selected := sourceDeliveryEntryContract(observed)
 	if selected == nil || original == nil || selected.GeneratedAt != original.GeneratedAt || !selected.Source.SameIdentity(original.Source) {
 		return nil, errSourceProductLifecycleScope
 	}
@@ -128,11 +159,15 @@ func (outbox *sourceDeliveryOutbox) reserveCreationContinuationLocked(cfg appcon
 	if err != nil {
 		return nil, err
 	}
-	candidate := *active
+	previous := outbox.state
+	candidate := *observed
 	candidate.ProtectedCreationLink, candidate.CreationContinuation = true, plan
 	outbox.state.Active = &candidate
+	if observed != active {
+		outbox.state.Latest = nil
+	}
 	if err := outbox.persistLocked(); err != nil {
-		outbox.state.Active = active
+		outbox.state = previous
 		return nil, err
 	}
 	return plan, nil
@@ -147,6 +182,14 @@ func prepareCreationContinuation(delivery updateout.Config, priorInput sourceDel
 		return nil, errSourceProductLifecycleScope
 	}
 	plan := &sourceCreationContinuation{Schema: sourceCreationContinuationSchema, Prior: priorInput, Original: continuationIdentity(original)}
+	target := original
+	if unanchoredEditsPossible(journal, original) {
+		projection, err := prepareUnanchoredCreationProjection(journal, original)
+		if err != nil {
+			return nil, err
+		}
+		target, plan.EditHolds = projection.Snapshot, projection.Holds
+	}
 	prev, _ := continuationTime(plan.Prior)
 	at, _ := continuationTime(plan.Original)
 	if !at.After(prev) {
@@ -157,7 +200,7 @@ func prepareCreationContinuation(delivery updateout.Config, priorInput sourceDel
 		cumulative[row.ProductCode] = row
 	}
 	var pending []canonical.Product
-	for _, row := range original.Products {
+	for _, row := range target.Products {
 		record, known := journal.Seen[row.ProductCode]
 		if !known {
 			return nil, errSourceProductLifecycleScope
@@ -177,7 +220,7 @@ func prepareCreationContinuation(delivery updateout.Config, priorInput sourceDel
 		}
 		pending = append(pending, row)
 	}
-	if len(pending) == 0 || len(pending) > creationLinkCatalogRowsMax {
+	if (len(pending) == 0 && len(plan.EditHolds) == 0) || len(pending) > creationLinkCatalogRowsMax {
 		return nil, errSourceProductLifecycleScope
 	}
 	currentCategories := make(map[string]canonical.Category, len(original.Categories))
@@ -239,7 +282,10 @@ func prepareCreationContinuation(delivery updateout.Config, priorInput sourceDel
 		pending = pending[n:]
 		at = at.Add(time.Nanosecond)
 	}
-	final, err := canonical.RetimeSnapshot(original, at)
+	if len(plan.Parts) == 0 {
+		at = at.Add(time.Nanosecond)
+	}
+	final, err := canonical.RetimeSnapshot(target, at)
 	if err != nil {
 		return nil, err
 	}

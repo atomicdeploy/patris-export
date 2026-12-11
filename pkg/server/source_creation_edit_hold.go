@@ -56,6 +56,22 @@ func (p sourceCreationHoldProjection) ordinarySnapshot() *canonical.Envelope {
 	return p.Snapshot
 }
 
+func unanchoredEditsPossible(journal sourceProductCreationsState, latest *canonical.Envelope) bool {
+	if latest == nil {
+		return false
+	}
+	rows := make(map[string]string, len(latest.Products))
+	for _, row := range latest.Products {
+		rows[row.ProductCode] = row.RecordHash
+	}
+	for code, record := range journal.Seen {
+		if record != nil && record.CatalogAnchor == "" && record.Witness != nil && record.Delivery != nil && record.Delivery.State == "pending" && record.Witness.RecordHash != rows[code] {
+			return true
+		}
+	}
+	return false
+}
+
 // prepareUnanchoredCreationProjection builds a candidate for joint receiver
 // verification only. It never writes to the catalog or changes either durable
 // state. An anchored or attempted creation may already be on the independent

@@ -112,6 +112,10 @@ func (rt *protectedCreationLinkRuntime) sourceWideCurrentComplete(ctx context.Co
 }
 
 func (outbox *sourceDeliveryOutbox) reserveNativeContinuationLocked(cfg appconfig.Config, rt *protectedCreationLinkRuntime, active *sourceDeliveryOutboxEntry) time.Duration {
+	return outbox.reserveNativeContinuationInputLocked(cfg, rt, active, active)
+}
+
+func (outbox *sourceDeliveryOutbox) reserveNativeContinuationInputLocked(cfg appconfig.Config, rt *protectedCreationLinkRuntime, active, observed *sourceDeliveryOutboxEntry) time.Duration {
 	j := outbox.productCreations
 	head := j.state.NativeHead
 	if head == nil || !head.valid() {
@@ -121,15 +125,16 @@ func (outbox *sourceDeliveryOutbox) reserveNativeContinuationLocked(cfg appconfi
 	// not bounded history. A newer receiver writer, unknown response or pending
 	// input cannot authorize a plan or assume the old raw input as current.
 	var receipt sourceDeliveryReceiptProbe
+	latestBefore := outbox.state.Latest
 	_, _, err := outbox.protectedExchangeLocked(func() ([]byte, int, error) {
 		value, err := rt.currentReceipt(outbox.nativeContext(), cfg, head.Input)
 		receipt = value
 		return nil, 0, err
 	})
-	if err != nil || outbox.state.Active != active || j.state.NativeHead != head {
+	if err != nil || outbox.state.Active != active || j.state.NativeHead != head || outbox.state.Latest != latestBefore {
 		return sourceDeliveryRetryMaximum
 	}
-	if _, err := outbox.reserveCreationContinuationLocked(cfg, receipt); err != nil {
+	if _, err := outbox.reserveCreationContinuationInputLocked(cfg, receipt, observed); err != nil {
 		return sourceDeliveryRetryMaximum
 	}
 	return 0
@@ -140,6 +145,12 @@ func (outbox *sourceDeliveryOutbox) processCreationContinuationLocked(cfg appcon
 	j := outbox.productCreations
 	if !plan.valid(active.Event.SnapshotContract) || j.state.NativeHead == nil {
 		return true, sourceDeliveryRetryMaximum
+	}
+	for _, hold := range plan.EditHolds {
+		record := j.state.Seen[hold.Code]
+		if record == nil || record.EventID != hold.EventID || record.CatalogAnchor != "" || record.NativeWitness != nil || record.Witness.RecordHash != hold.FirstRowHash {
+			return true, sourceDeliveryRetryMaximum
+		}
 	}
 	prior := plan.Prior
 	if plan.Cursor > 0 {
@@ -209,7 +220,7 @@ func (outbox *sourceDeliveryOutbox) finishCreationContinuationLocked(cfg appconf
 	if !ok {
 		return true, sourceDeliveryRetryMaximum
 	}
-	complete, err := canonical.RetimeSnapshot(active.Event.SnapshotContract, at)
+	complete, err := plan.finalProjection(active.Event.SnapshotContract, at)
 	if err != nil || continuationIdentity(complete) != plan.Final {
 		return true, sourceDeliveryRetryMaximum
 	}

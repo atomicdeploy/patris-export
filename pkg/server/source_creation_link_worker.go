@@ -77,6 +77,21 @@ func (outbox *sourceDeliveryOutbox) processProtectedCreationLinkLocked(cfg appco
 		}
 	}
 	anchor, selector := j.creationLinkAnchorForInput(input)
+	if anchor.StatusSelectorJSON == "" && active.Attempts == 0 && !active.OutcomeUnknown && active.State == "pending" {
+		observed := active
+		if outbox.state.Latest != nil {
+			observed = outbox.state.Latest
+		}
+		if unanchoredEditsPossible(j.state, observed.Event.SnapshotContract) {
+			// A later genuine observation may have edited/deleted a raw row
+			// in the unattempted active snapshot. Never send that stale row.
+			active.ProtectedCreationLink, active.FailureCode = true, "creation_link_unanchored_edit_hold"
+			if err := outbox.persistLocked(); err == nil {
+				return true, true, outbox.reserveNativeContinuationInputLocked(cfg, rt, active, observed)
+			}
+			return true, true, sourceDeliveryRetryMaximum
+		}
+	}
 	if !active.ProtectedCreationLink || anchor.StatusSelectorJSON == "" {
 		prepared, err := prepareCreationLinkCatalog(cfg.SendUpdates, active.Event, j.state)
 		if err != nil {

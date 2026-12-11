@@ -267,9 +267,12 @@ copy of the exact canonical first row and its byte digest. This copy is local
 evidence; it is not included in the original event, notification facts, witness
 request or viewer. It must not be used to publish stale inventory or prices.
 Older journals or rows over the private size bound have no such proof; the
-current row must not be used to fill the gap. A receiver qualification candidate
-can omit a never-anchored edited/deleted Code as explicit quarantine while
-preserving all unrelated rows. That candidate has no transport authority, and
-does not settle a previously admitted or ambiguous native operation. A
-candidate containing an untouched genuine creation still requires the
-protected marker sequence for that exact Code; it is not an ordinary input.
+current row must not be used to fill the gap. If a newer genuine observation
+edits or deletes a Code before its first catalog anchor, ordered continuation
+can replace the unattempted input with the newer one and hold the unresolved
+Code as explicit quarantine. Unrelated rows progress on that protected plan
+only after the existing paired current/full-receipt checks. Any untouched real
+creation inside that plan still requires its own protected marker. Neither a
+previously admitted/ambiguous native operation nor the edited first creation is
+settled by the projection. Quarantine protects exact catalog membership; it is
+not a blanket freeze on site-owned repricing for earlier receiver rows.
