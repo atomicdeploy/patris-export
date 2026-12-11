@@ -129,6 +129,35 @@ func TestProtectedCreationLinkCoverageOverflowRetainsAllIdentities(t *testing.T)
 	}
 }
 
+func TestProtectedCreationLinkViewerCannotConsumeFirstWatcherEvent(t *testing.T) {
+	s, path, cfg, baseline, start := protectedRuntimeFixture(t, "https://owner.invalid")
+	o, err := newSourceDeliveryOutbox(s, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.sourceDeliveryOutbox = o
+	baselineEvent := sourceSnapshotEvent(recordpipe.Result{Contract: baseline}, "kala.db", start)
+	if err := o.enqueueWithObservation(cfg, baselineEvent, start, start, true); err != nil {
+		t.Fatal(err)
+	}
+	at := start.Add(time.Second)
+	snapshot := ackSnapshotAt(t, []canonical.Product{{ProductCode: "100001987"}, {ProductCode: lifecycleFixtureCode, Name: "Fixture part"}}, cfg.Canonical.SourceID, at)
+	result := recordpipe.Result{Contract: snapshot}
+	event := sourceSnapshotEvent(result, "kala.db", at)
+	if err := s.dispatchUpdateAndCommitBaseline(result, event, at); err != nil || o.state.Active != nil || s.lastRecordsReady || o.productCreations.captured != 0 {
+		t.Fatal("viewer refresh could publish or hide a genuine creation")
+	}
+	if err := o.enqueue(cfg, event, at, at); !errors.Is(err, errSourceProductLifecycleScope) || o.state.Active != nil {
+		t.Fatal("non-watcher caller could publish an unseen Code")
+	}
+	if err := o.captureUnchangedProductObservation(cfg, snapshot, at, at); err != nil || sourceDeliveryEntryID(o.state.Active) != snapshot.EventID || o.productCreations.captured != 1 {
+		t.Fatalf("genuine observation with an empty viewer diff lost its catalog input: %v", err)
+	}
+	if err := o.captureUnchangedProductObservation(cfg, snapshot, at, at); err != nil || o.state.Latest != nil || o.productCreations.captured != 1 {
+		t.Fatal("unchanged observation duplicated the occupied input")
+	}
+}
+
 func TestProtectedCreationLinkNativeWordPressWirePin(t *testing.T) {
 	// This real Go vector was consumed by the independent disposable
 	// WordPress/WooCommerce/MariaDB receiver tests for REST and command WS.

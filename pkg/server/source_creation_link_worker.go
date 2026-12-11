@@ -65,6 +65,13 @@ func (outbox *sourceDeliveryOutbox) processProtectedCreationLinkLocked(cfg appco
 	if input == nil {
 		return true, true, sourceDeliveryRetryMaximum
 	}
+	for _, row := range input.Products {
+		if _, known := j.state.Seen[row.ProductCode]; !known {
+			// A pre-existing or damaged entry cannot bypass capture even if
+			// its frame would contain no requirements.
+			return true, true, sourceDeliveryRetryMaximum
+		}
+	}
 	var anchor sourceCreationLinkAnchor
 	var selector creationLinkCatalogSelector
 	for _, saved := range j.state.CatalogAnchors {

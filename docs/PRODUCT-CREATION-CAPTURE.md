@@ -226,7 +226,10 @@ credential, queue, browser WebSocket topic or provider API is introduced.
    and does not send the enrolled snapshot again. If it differs, hold the
    proposed cut and reconcile the publisher's receipt and actual source; do not
    erase or reseed a journal. With capture enabled, an authenticated manual
-   refresh-and-wait cannot send unseen or unconfirmed product identities.
+   refresh-and-wait cannot send unseen or unconfirmed product identities. An
+   ordinary viewer refresh is presentation-only in this mode. A real file
+   observation can still enqueue a protected input when the viewer delta is
+   empty; a viewer refresh cannot consume the first creation.
 4. The worker admits each exact pre-write witness, then sends one separately
    reserved catalog body. A lost or ambiguous response is resolved only by
    the original typed selector, with bounded request duration and persistent

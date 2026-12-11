@@ -163,6 +163,9 @@ func (outbox *sourceDeliveryOutbox) enqueueWithObservation(cfg appconfig.Config,
 
 	outbox.mu.Lock()
 	defer outbox.mu.Unlock()
+	if creationLinkEnabled(cfg.SendUpdates) && !filesystemObservation {
+		return errSourceProductLifecycleScope
+	}
 	if outbox.state.Active != nil && outbox.state.Active.ProtectedCreationLink && outbox.state.DestinationKey != key {
 		return errSourceProductLifecycleScope
 	}
@@ -236,7 +239,8 @@ func (outbox *sourceDeliveryOutbox) enqueueWithObservation(cfg appconfig.Config,
 }
 
 // Capture a genuine watcher observation whose catalog revision has already
-// been seen by a manual reader. Do not enqueue or modify a catalog delivery.
+// been seen by a manual reader. The private V4 binding must also get an active
+// or latest catalog input for a new Code even when the viewer delta is empty.
 func (outbox *sourceDeliveryOutbox) captureUnchangedProductObservation(cfg appconfig.Config, snapshot *canonical.Envelope, observedAt, queuedAt time.Time) error {
 	if outbox == nil || !cfg.SendUpdates.CaptureProductCreations || sourceDeliveryDestinationKey(cfg) == "" {
 		return errSourceProductCreations
@@ -245,8 +249,39 @@ func (outbox *sourceDeliveryOutbox) captureUnchangedProductObservation(cfg appco
 		return err
 	}
 	outbox.mu.Lock()
+	if outbox.needsNativeCreationCatalogLocked(snapshot) {
+		outbox.mu.Unlock()
+		event := updateout.Event{Type: "initial", Timestamp: queuedAt.UTC().Format(time.RFC3339Nano), SourceObservedAt: observedAt,
+			Source: snapshot.Source.Dataset, KeyField: "Code", Contract: snapshot, SnapshotContract: snapshot}
+		return outbox.enqueueWithObservation(cfg, event, queuedAt, queuedAt, true)
+	}
 	defer outbox.mu.Unlock()
 	return outbox.captureProductObservationLocked(cfg, snapshot, nil, observedAt, queuedAt)
+}
+
+func (outbox *sourceDeliveryOutbox) needsNativeCreationCatalogLocked(snapshot *canonical.Envelope) bool {
+	j := outbox.productCreations
+	if j == nil || j.lifecycle == nil || j.lifecycle.native == nil || j.state.Seen == nil {
+		return false
+	}
+	covered := make(map[string]bool)
+	for _, entry := range []*sourceDeliveryOutboxEntry{outbox.state.Active, outbox.state.Latest} {
+		if pending := sourceDeliveryEntryContract(entry); pending != nil {
+			for _, row := range pending.Products {
+				covered[row.ProductCode] = true
+			}
+		}
+	}
+	for _, row := range snapshot.Products {
+		seen, known := j.state.Seen[row.ProductCode]
+		// Unseen must get a real observation enqueue even if some older state
+		// had that Code. A captured obligation needs an input only if no slot
+		// already carries it.
+		if !known || (seen != nil && !seen.NativeWitness.catalogCommitted() && !covered[row.ProductCode]) {
+			return true
+		}
+	}
+	return false
 }
 
 func (outbox *sourceDeliveryOutbox) captureProductObservationLocked(cfg appconfig.Config, snapshot *canonical.Envelope, deleted []canonical.Tombstone, observedAt, queuedAt time.Time) error {

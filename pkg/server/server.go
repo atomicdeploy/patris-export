@@ -2804,6 +2804,11 @@ func (s *Server) dispatchUpdateObservation(event updateout.Event, preparedAt tim
 // delivery enqueue. A storage failure leaves the prior baseline intact so the
 // same source revision remains discoverable on the next observation.
 func (s *Server) dispatchUpdateAndCommitBaseline(result recordpipe.Result, event updateout.Event, preparedAt time.Time) error {
+	if creationLinkEnabled(s.Config().SendUpdates) {
+		// A viewer refresh has no filesystem observation. It must not publish
+		// a new Code or consume the shared watcher comparison baseline.
+		return nil
+	}
 	if err := s.dispatchUpdateEvent(event, preparedAt); err != nil {
 		return err
 	}
