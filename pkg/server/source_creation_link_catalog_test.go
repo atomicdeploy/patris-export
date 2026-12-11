@@ -47,6 +47,8 @@ func TestCreationLinkCatalogFreezesWireBytesAndDistinctRevisions(t *testing.T) {
 	cfg := o.server.Config().SendUpdates
 	*now = now.Add(time.Second)
 	latest := ackSnapshotAt(t, []canonical.Product{{ProductCode: "100001987", Name: "برد<&>\u2028\u2029"}, {ProductCode: lifecycleFixtureCode}}, journal.state.SourceID, *now)
+	meta := canonical.JSONExtensions{"origin_hint": json.RawMessage(`"fixture"`)}
+	latest.Source.Extensions = &meta
 	event := sourceSnapshotEvent(recordpipe.Result{Contract: latest}, "kala.db", now.Add(-time.Millisecond))
 	prepared, err := prepareCreationLinkCatalog(cfg, event, journal.state)
 	if err != nil || prepared.Framed != 1 || prepared.Required != 1 {
@@ -58,17 +60,22 @@ func TestCreationLinkCatalogFreezesWireBytesAndDistinctRevisions(t *testing.T) {
 		t.Fatal("creation capture is not the exact old witness, independent of the catalog anchor")
 	}
 	var body struct {
-		CreationLink string `json:"creation_link_v1"`
-		EventID      string `json:"event_id"`
+		CreationLink string           `json:"creation_link_v1"`
+		EventID      string           `json:"event_id"`
+		Source       canonical.Source `json:"source"`
 	}
 	if !bytes.HasSuffix(prepared.Body, []byte("\n")) || json.Unmarshal(prepared.Body, &body) != nil || body.CreationLink != prepared.Selector.CreationLinkV1 ||
 		body.EventID != frame.Catalog.EventID || prepared.Selector.CatalogInputBodySHA256 != "sha256:"+lifecycleHash(prepared.Body) || latest.Extensions != nil {
 		t.Fatal("exact prepared wire body, selector, or ordinary projection changed")
 	}
+	if body.Source.Extensions == nil || string((*body.Source.Extensions)["origin_hint"]) != `"fixture"` {
+		t.Fatal("typed encoding changed provider metadata in the catalog wire body")
+	}
 	status, err := prepared.Selector.marshalStatus()
 	var selector creationLinkCatalogSelector
 	if err != nil || json.Unmarshal(status, &selector) != nil || selector.CreationLinkV1 != body.CreationLink || selector.EventID != body.EventID ||
-		selector.CatalogInputBodySHA256 != prepared.Selector.CatalogInputBodySHA256 || !selector.Source.SameIdentity(latest.Source) || selector.GeneratedAt != latest.GeneratedAt {
+		selector.CatalogInputBodySHA256 != prepared.Selector.CatalogInputBodySHA256 || !selector.Source.SameIdentity(latest.Source) ||
+		selector.Source.Extensions != nil || selector.GeneratedAt != latest.GeneratedAt {
 		t.Fatal("status did not retain the sent body hash and exact input tuple")
 	}
 	*now = now.Add(time.Second)
@@ -119,6 +126,12 @@ func TestCreationLinkCatalogNinthRequiredRowRemainsHeld(t *testing.T) {
 func TestCreationLinkCatalogReservationIsAtomicAndSurvivesLatestAndRestart(t *testing.T) {
 	o, now := fixtureCreationLinkCatalog(t)
 	journal := o.productCreations
+	findWitness := func(o *sourceDeliveryOutbox, code, eventID string) (sourceCreationLinkWitness, bool) {
+		return o.readCreationLinkWitness(journal.state.LifecycleScope, journal.state.SourceID, journal.state.Dataset, code, eventID)
+	}
+	if _, ok := findWitness(o, lifecycleFixtureCode, lifecycleFixtureID); ok {
+		t.Fatal("an unanchored capture was treated as protected first-transmitted proof")
+	}
 	// This local fixture marks the silent initial catalog baseline as accepted
 	// before reserving the queued first creation. No real transport runs.
 	o.mu.Lock()
@@ -173,5 +186,18 @@ func TestCreationLinkCatalogReservationIsAtomicAndSurvivesLatestAndRestart(t *te
 	if !exact || sourceDeliveryEntryContract(reopened.state.Latest).EventID == selector.EventID || selector.CatalogInputBodySHA256 != digest ||
 		selector.CreationLinkV1 != prepared.Selector.CreationLinkV1 || retained.SenderCoverageSHA256 != prepared.SenderCoverageSHA256 {
 		t.Fatal("newer coalesced slot or restart displaced the reserved selector")
+	}
+	witness, ok := findWitness(reopened, lifecycleFixtureCode, lifecycleFixtureID)
+	first := reopened.productCreations.state.Seen[lifecycleFixtureCode]
+	if !ok || witness.EventID != lifecycleFixtureID || witness.EventSHA256 != first.Delivery.EventSHA256 || witness.RecordHash != first.Witness.RecordHash ||
+		witness.CatalogEventID != selector.EventID || witness.CatalogInputBodySHA256 != digest || witness.ProductCode != lifecycleFixtureCode ||
+		witness.CaptureGeneratedAt != first.Witness.GeneratedAt || witness.CaptureSnapshotID != first.SnapshotEventID {
+		t.Fatal("protected witness did not preserve the exact first capture and first catalog anchor")
+	}
+	if _, ok := findWitness(reopened, "2345", lifecycleFixtureID); ok {
+		t.Fatal("a normalized lookalike Code borrowed the anchor")
+	}
+	if _, ok := reopened.readCreationLinkWitness("different-scope", witness.SourceID, witness.Dataset, witness.ProductCode, witness.EventID); ok {
+		t.Fatal("wrong scope exposed protected witness")
 	}
 }

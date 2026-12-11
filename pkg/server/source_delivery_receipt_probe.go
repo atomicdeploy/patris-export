@@ -71,50 +71,16 @@ func probeSourceDeliveryReceipt(ctx context.Context, cfg appconfig.Config, input
 	if _, err := time.Parse(time.RFC3339Nano, input.GeneratedAt); err != nil {
 		return sourceDeliveryReceiptProbe{}, errSourceDeliveryReceiptProbe
 	}
-	delivery := updateout.Normalize(cfg.SendUpdates)
-	secret, err := updateout.ResolveProductSyncSecret(delivery)
-	if err != nil || secret == "" {
-		return sourceDeliveryReceiptProbe{}, errSourceDeliveryReceiptProbe
-	}
-	endpoint, err := sourceDeliveryReceiptProbeURL(delivery.URL)
-	if err != nil {
-		return sourceDeliveryReceiptProbe{}, errSourceDeliveryReceiptProbe
-	}
 	body, err := json.Marshal(sourceDeliveryReceiptRequest{EventID: input.EventID, GeneratedAt: input.GeneratedAt, Source: input.Source})
 	if err != nil {
 		return sourceDeliveryReceiptProbe{}, errSourceDeliveryReceiptProbe
 	}
-	timeout, err := time.ParseDuration(delivery.Timeout)
-	if err != nil || timeout <= 0 {
-		timeout = 10 * time.Second
-	}
-	if timeout > 30*time.Second {
-		timeout = 30 * time.Second
-	}
-	bounded, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	request, err := http.NewRequestWithContext(bounded, http.MethodPost, endpoint, bytes.NewReader(body))
+	responseBody, status, err := postSourceDeliveryReceipt(ctx, cfg, body, sourceDeliveryReceiptMaxBytes)
 	if err != nil {
-		return sourceDeliveryReceiptProbe{}, errSourceDeliveryReceiptProbe
+		return sourceDeliveryReceiptProbe{}, err
 	}
-	request.Header.Set("Accept", "application/json")
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("User-Agent", "patris-export")
-	request.Header.Set(updateout.ProductSyncSecretHeader, secret)
-	response, err := sourceDeliveryReceiptHTTPClient().Do(request)
-	if err != nil {
-		if response != nil && response.Body != nil {
-			response.Body.Close()
-		}
-		return sourceDeliveryReceiptProbe{}, errSourceDeliveryReceiptProbe
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return sourceDeliveryReceiptProbe{}, sourceDeliveryReceiptProbeResponseError(response.StatusCode, response.Body)
-	}
-	responseBody, err := io.ReadAll(io.LimitReader(response.Body, sourceDeliveryReceiptMaxBytes+1))
-	if err != nil || len(responseBody) > sourceDeliveryReceiptMaxBytes {
-		return sourceDeliveryReceiptProbe{}, errSourceDeliveryReceiptProbe
+	if status != http.StatusOK {
+		return sourceDeliveryReceiptProbe{}, sourceDeliveryReceiptProbeResponseError(status, bytes.NewReader(responseBody))
 	}
 	decoder := json.NewDecoder(bytes.NewReader(responseBody))
 	decoder.DisallowUnknownFields()
@@ -127,6 +93,53 @@ func probeSourceDeliveryReceipt(ctx context.Context, cfg appconfig.Config, input
 		return sourceDeliveryReceiptProbe{}, errSourceDeliveryReceiptProbe
 	}
 	return receipt, nil
+}
+
+// Transport shared by both protected status selectors. A caller chooses its
+// packet limit and decides what, if anything, the response actually proves.
+func postSourceDeliveryReceipt(ctx context.Context, cfg appconfig.Config, body []byte, maxBytes int) ([]byte, int, error) {
+	delivery := updateout.Normalize(cfg.SendUpdates)
+	secret, err := updateout.ResolveProductSyncSecret(delivery)
+	if err != nil || secret == "" {
+		return nil, 0, errSourceDeliveryReceiptProbe
+	}
+	endpoint, err := sourceDeliveryReceiptProbeURL(delivery.URL)
+	if err != nil {
+		return nil, 0, errSourceDeliveryReceiptProbe
+	}
+	timeout, err := time.ParseDuration(delivery.Timeout)
+	if err != nil || timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	if timeout > 30*time.Second {
+		timeout = 30 * time.Second
+	}
+	bounded, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(bounded, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, 0, errSourceDeliveryReceiptProbe
+	}
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("User-Agent", "patris-export")
+	request.Header.Set(updateout.ProductSyncSecretHeader, secret)
+	response, err := sourceDeliveryReceiptHTTPClient().Do(request)
+	if err != nil {
+		if response != nil && response.Body != nil {
+			response.Body.Close()
+		}
+		return nil, 0, errSourceDeliveryReceiptProbe
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusServiceUnavailable {
+		return nil, response.StatusCode, nil
+	}
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, int64(maxBytes)+1))
+	if err != nil || len(responseBody) > maxBytes {
+		return nil, 0, errSourceDeliveryReceiptProbe
+	}
+	return responseBody, response.StatusCode, nil
 }
 
 func sourceDeliveryReceiptProbeResponseError(status int, body io.Reader) error {

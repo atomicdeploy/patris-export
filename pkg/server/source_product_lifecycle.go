@@ -219,14 +219,16 @@ func lifecycleRequest(record *sourceProductCreation, operation sourceLifecycleOp
 // actual first transmitted catalog body/coverage plus the typed Woo receipt.
 // This item alone proves neither receipt nor admission to the broker.
 type sourceCreationLinkItem struct {
-	Event   sourceLifecycleRequest `json:"event"`
-	Capture struct {
-		SnapshotID     string `json:"snapshot_id"`
-		SourceRevision string `json:"source_revision"`
-		GeneratedAt    string `json:"generated_at"`
-	} `json:"capture"`
-	ProductCode string `json:"product_code"`
-	RecordHash  string `json:"record_hash"`
+	Event       sourceLifecycleRequest    `json:"event"`
+	Capture     sourceCreationLinkCapture `json:"capture"`
+	ProductCode string                    `json:"product_code"`
+	RecordHash  string                    `json:"record_hash"`
+}
+
+type sourceCreationLinkCapture struct {
+	SnapshotID     string `json:"snapshot_id"`
+	SourceRevision string `json:"source_revision"`
+	GeneratedAt    string `json:"generated_at"`
 }
 
 func sourceCreationLinkForRecord(code string, record *sourceProductCreation) sourceCreationLinkItem {
