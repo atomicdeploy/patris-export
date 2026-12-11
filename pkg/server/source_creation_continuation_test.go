@@ -142,10 +142,10 @@ func (s *creationContinuationLocalReceiver) ServeHTTP(w http.ResponseWriter, r *
 	if strings.HasSuffix(r.URL.Path, "/receipt") {
 		var query sourceDeliveryReceiptRequest
 		_ = json.Unmarshal(raw, &query)
-		if link, ok := s.links[query.EventID]; ok && body["creation_link_v1"] != nil {
+		if link, ok := s.links[query.EventID]; ok && body["creation_link"] != nil {
 			inner, _ := json.Marshal(link)
 			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"schema": sourceDeliveryReceiptSchema, "status": "applied", "pending_products": 0,
-				"deferred_products": 0, "event_id": link.Catalog.EventID, "generated_at": link.Catalog.GeneratedAt, "observed_at": s.observedAt, "source": query.Source, "creation_link_receipt_v1": string(inner)}})
+				"deferred_products": 0, "event_id": link.Catalog.EventID, "generated_at": link.Catalog.GeneratedAt, "observed_at": s.observedAt, "source": query.Source, "creation_link_receipt": string(inner)}})
 			return
 		}
 		if query.EventID == s.last.EventID && query.GeneratedAt == s.last.GeneratedAt && query.Source.SameIdentity(s.last.Source) && len(body) == 3 {
@@ -161,7 +161,7 @@ func (s *creationContinuationLocalReceiver) ServeHTTP(w http.ResponseWriter, r *
 	if s.writes[hash] != 1 {
 		s.t.Error("already attempted body was replayed")
 	}
-	if body["creation_link_witness_v1"] != nil {
+	if body["creation_link_witness"] != nil {
 		var request sourceCreationWitnessEnvelope
 		_ = json.Unmarshal(raw, &request)
 		proof := request.Payload.Witness
@@ -182,7 +182,7 @@ func (s *creationContinuationLocalReceiver) ServeHTTP(w http.ResponseWriter, r *
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if linkJSON := body["creation_link_v1"]; linkJSON != nil {
+	if linkJSON := body["creation_link"]; linkJSON != nil {
 		var opaque string
 		_ = json.Unmarshal(linkJSON, &opaque)
 		var wrapped creationLinkCatalogWrapper

@@ -35,9 +35,9 @@ func nativeWitnessPacket(selector creationLinkCatalogSelector, item sourceCreati
 	if !ok {
 		return sourceCreationWitnessPacket{}, errSourceProductLifecycleScope
 	}
-	return prepareSourceCreationWitnessPacket(sourceCreationLinkAdmission{
+	return encodeSourceCreationWitnessPacket(sourceCreationLinkAdmission{
 		Item: item, Witness: creationLinkWitnessForRecord(selector, item.ProductCode, row), Product: facts,
-	})
+	}, selector.legacy())
 }
 
 func (w *sourceNativeWitness) valid(selector creationLinkCatalogSelector, item sourceCreationLinkItem, row *sourceProductCreation) bool {
@@ -145,6 +145,19 @@ func (outbox *sourceDeliveryOutbox) processAnchoredCreationInputLocked(cfg appco
 		ctx = context.Background()
 	}
 	if active.Attempts == 0 {
+		if selector.legacy() {
+			// A stored legacy anchor cannot authorize a fresh native write.
+			// Only read back an already-reserved witness, with its original
+			// status bytes. Never rebuild a historical catalog input with the
+			// current member names, even if its reported attempts are zero.
+			for _, item := range frame.Items {
+				row := j.state.Seen[item.ProductCode]
+				if row != nil && row.NativeWitness != nil && !row.NativeWitness.WitnessOK {
+					return true, outbox.processNativeWitnessLocked(ctx, cfg, rt, selector, item, row)
+				}
+			}
+			return true, sourceDeliveryRetryMaximum
+		}
 		for _, item := range frame.Items {
 			row := j.state.Seen[item.ProductCode]
 			if row != nil && row.NativeWitness != nil && row.NativeWitness.WitnessOK {
@@ -152,7 +165,7 @@ func (outbox *sourceDeliveryOutbox) processAnchoredCreationInputLocked(cfg appco
 			}
 			return true, outbox.processNativeWitnessLocked(ctx, cfg, rt, selector, item, row)
 		}
-		body, err := updateout.EncodeProductSyncWithCreationLink(delivery, event, selector.CreationLinkV1)
+		body, err := updateout.EncodeProductSyncWithCreationLink(delivery, event, selector.CreationLink)
 		if err != nil || "sha256:"+lifecycleHash(body) != selector.CatalogInputBodySHA256 {
 			return true, sourceDeliveryRetryMaximum
 		}
@@ -237,6 +250,9 @@ func (outbox *sourceDeliveryOutbox) processNativeWitnessLocked(ctx context.Conte
 	journal := outbox.productCreations
 	next := *row
 	first := row.NativeWitness == nil
+	if first && len(packet.Body) == 0 {
+		return sourceDeliveryRetryMaximum
+	}
 	state := sourceNativeWitness{ExactStatusJSON: string(packet.Status)}
 	if !first {
 		state = *row.NativeWitness

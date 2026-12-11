@@ -36,7 +36,7 @@ func fixtureCreationLinkStatus(t *testing.T) (sourceCreationLinkAnchor, sourceCr
 	frame := fixtureCreationLinkFrame(t, prepared)
 	item := frame.Items[0]
 	var w creationLinkCatalogWrapper
-	if err := json.Unmarshal([]byte(prepared.Selector.CreationLinkV1), &w); err != nil {
+	if err := json.Unmarshal([]byte(prepared.Selector.CreationLink), &w); err != nil {
 		t.Fatal(err)
 	}
 	return anchor, sourceCreationLinkReceipt{
@@ -58,11 +58,11 @@ func fixtureCreationLinkStatusBody(t *testing.T, anchor sourceCreationLinkAnchor
 		Success bool `json:"success"`
 		Data    struct {
 			sourceDeliveryReceiptProbe
-			Opaque string `json:"creation_link_receipt_v1"`
+			Opaque string `json:"creation_link_receipt"`
 		} `json:"data"`
 	}{Success: true, Data: struct {
 		sourceDeliveryReceiptProbe
-		Opaque string `json:"creation_link_receipt_v1"`
+		Opaque string `json:"creation_link_receipt"`
 	}{sourceDeliveryReceiptProbe{Schema: sourceDeliveryReceiptSchema, Status: sourceDeliveryReceiptApplied, EventID: selector.EventID,
 		GeneratedAt: selector.GeneratedAt, Source: selector.Source, ObservedAt: "2026-12-11T12:00:00+00:00"}, raw}}, "", "  ")
 	if err != nil {
@@ -101,6 +101,42 @@ func TestCreationLinkReceiptUsesAuthenticatedExactStatusSelector(t *testing.T) {
 	cfg.SendUpdates.CaptureProductCreations = false
 	if _, err := probeSourceCreationLinkReceipt(context.Background(), cfg, expected.Namespace, anchor); err == nil || requests.Load() != 1 {
 		t.Fatal("disabled local lane sent a typed receipt request")
+	}
+}
+
+func TestCreationLinkReceiptSelectsHistoricalSpellingOnlyForExactHistoricalSelector(t *testing.T) {
+	current, expected, _ := fixtureCreationLinkStatus(t)
+	historical := current
+	historical.StatusSelectorJSON = strings.Replace(current.StatusSelectorJSON, `"creation_link":`, `"creation_link_v1":`, 1)
+	selector, ok := historical.selector()
+	if !ok || !selector.legacy() || selector.CreationLink != "" {
+		t.Fatal("exact retained status bytes were not recognized as historical")
+	}
+	reencoded, err := selector.marshalStatus()
+	if err != nil || string(reencoded) != historical.StatusSelectorJSON {
+		t.Fatal("historical selector was normalized or rewritten")
+	}
+	mixed := historical
+	canonicalMember, _ := json.Marshal(selector.opaque())
+	mixed.StatusSelectorJSON = strings.Replace(mixed.StatusSelectorJSON, `"creation_link_v1":`, `"creation_link":`+string(canonicalMember)+`,"creation_link_v1":`, 1)
+	if _, ok := mixed.selector(); ok {
+		t.Fatal("ambiguous selector aliases were accepted")
+	}
+	opaque, _ := json.Marshal(expected)
+	now := fixtureCreationLinkStatusBody(t, current, string(opaque))
+	old := bytes.Replace(now, []byte(`"creation_link_receipt":`), []byte(`"creation_link_receipt_v1":`), 1)
+	mixedReply := bytes.Replace(now, []byte(`"creation_link_receipt":`), []byte(`"creation_link_receipt_v1":null,"creation_link_receipt":`), 1)
+	for _, trial := range []struct {
+		anchor sourceCreationLinkAnchor
+		body   []byte
+		want   bool
+	}{
+		{current, now, true}, {current, old, false}, {historical, old, true},
+		{historical, now, false}, {current, mixedReply, false}, {historical, mixedReply, false},
+	} {
+		if _, err := decodeSourceCreationLinkReceipt(http.StatusOK, trial.body, expected.Namespace, trial.anchor); (err == nil) != trial.want {
+			t.Fatalf("receipt member escaped its exact selector family: %v", err)
+		}
 	}
 }
 

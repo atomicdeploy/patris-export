@@ -182,11 +182,28 @@ func TestProtectedCreationLinkNativeWordPressWirePin(t *testing.T) {
 		if item.ProductCode != code {
 			continue
 		}
-		packet, err := nativeWitnessPacket(prepared.Selector, item, o.productCreations.state.Seen[code])
-		if err != nil || prepared.Selector.CatalogInputBodySHA256 != "sha256:20c2d60214f1dc4849b24e54917ab04dc5248f7050b6fc4cafd8d71b616e4232" ||
-			packet.Selector.WitnessSHA256 != "sha256:1ae1b7f29ade93e1ed4868c40dfb8807a58e4e76d23e9e2cb5372c8ed8d6cab4" ||
-			lifecycleHash(packet.Status) != "63d3aa49758cd940a06a6dc0284abe3e72bca30760c7e0534f1277eeb1c07d03" {
-			t.Fatalf("normal worker byte projection drifted from the receiver's qualified vector: %v", err)
+		row := o.productCreations.state.Seen[code]
+		packet, err := nativeWitnessPacket(prepared.Selector, item, row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyCatalog := strings.Replace(string(prepared.Body), `"creation_link":`, `"creation_link_v1":`, 1)
+		legacySelector := prepared.Selector
+		legacySelector.LegacyCreationLink, legacySelector.CreationLink = legacySelector.CreationLink, ""
+		legacySelector.CatalogInputBodySHA256 = "sha256:" + lifecycleHash([]byte(legacyCatalog))
+		oldRow := *row
+		oldRow.CatalogAnchor = legacySelector.CatalogInputBodySHA256
+		legacy, err := nativeWitnessPacket(legacySelector, item, &oldRow)
+		if err != nil || len(legacy.Body) != 0 ||
+			legacySelector.CatalogInputBodySHA256 != "sha256:20c2d60214f1dc4849b24e54917ab04dc5248f7050b6fc4cafd8d71b616e4232" ||
+			legacy.Selector.WitnessSHA256 != "sha256:1ae1b7f29ade93e1ed4868c40dfb8807a58e4e76d23e9e2cb5372c8ed8d6cab4" ||
+			lifecycleHash(legacy.Status) != "63d3aa49758cd940a06a6dc0284abe3e72bca30760c7e0534f1277eeb1c07d03" {
+			t.Fatalf("legacy status reader changed the receiver's qualified historical vector: %v", err)
+		}
+		if prepared.Selector.CatalogInputBodySHA256 != "sha256:c0172e5bcbf25b9d25261824cbc4e894c8319546516ccf3df22f3cf51d9b884c" ||
+			packet.Selector.WitnessSHA256 != "sha256:f4c71a6a1d919220c12bd97544c3b67170988ddd87a4310e9cc43669e4587bb3" ||
+			lifecycleHash(packet.Status) != "65c413731980bf1b8f8c14e6126f21fb4b3f34848b21ed5832139de9f5d93a67" {
+			t.Fatalf("current versionless vector: catalog=%s witness=%s status=%s", prepared.Selector.CatalogInputBodySHA256, packet.Selector.WitnessSHA256, lifecycleHash(packet.Status))
 		}
 		return
 	}
@@ -214,11 +231,11 @@ func TestProtectedCreationLinkRestUnknownOnlyReadsAcrossRestart(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if got := strings.HasSuffix(r.URL.Path, "/receipt"); got != (members["creation_link_witness_status_v1"] != nil || members["catalog_input_body_sha256"] != nil) {
+		if got := strings.HasSuffix(r.URL.Path, "/receipt"); got != (members["creation_link_witness_status"] != nil || members["catalog_input_body_sha256"] != nil) {
 			t.Error("unexpected private operation route")
 		}
 		switch {
-		case members["creation_link_witness_v1"] != nil:
+		case members["creation_link_witness"] != nil:
 			witnessWrites++
 			var envelope sourceCreationWitnessEnvelope
 			_ = json.Unmarshal(raw, &envelope)
@@ -228,7 +245,7 @@ func TestProtectedCreationLinkRestUnknownOnlyReadsAcrossRestart(t *testing.T) {
 				t.Error("witness did not retain the exact event and captured facts")
 			}
 			w.WriteHeader(http.StatusServiceUnavailable) // unknown after commit
-		case members["creation_link_witness_status_v1"] != nil:
+		case members["creation_link_witness_status"] != nil:
 			witnessReads++
 			var status sourceCreationWitnessStatus
 			if json.Unmarshal(raw, &status) != nil || status.Witness != packet {
@@ -257,7 +274,7 @@ func TestProtectedCreationLinkRestUnknownOnlyReadsAcrossRestart(t *testing.T) {
 			}
 			item := frame.Items[0]
 			var wrapper creationLinkCatalogWrapper
-			_ = json.Unmarshal([]byte(selector.CreationLinkV1), &wrapper)
+			_ = json.Unmarshal([]byte(selector.CreationLink), &wrapper)
 			inner, _ := json.Marshal(sourceCreationLinkReceipt{
 				Schema: "digitalogic.product-creation-link-receipt.v1", Namespace: protectedFixtureNamespace, FrameSHA256: wrapper.FrameSHA256,
 				CatalogInputBodySHA256: bodyHash, SenderCoverageSHA256: anchor.SenderCoverageSHA256, ReceiverFloorSHA256: "sha256:" + strings.Repeat("d", 64), Catalog: frame.Catalog, Coverage: frame.Coverage,
@@ -265,7 +282,7 @@ func TestProtectedCreationLinkRestUnknownOnlyReadsAcrossRestart(t *testing.T) {
 					RecordHash: item.RecordHash, Capture: item.Capture, State: "committed", Effect: "created_new_woo_product", ProductID: "42", MarkerID: strings.Repeat("c", 64)}},
 			})
 			_, _ = w.Write(fixtureCreationLinkStatusBody(t, anchor, string(inner)))
-		case members["creation_link_v1"] != nil:
+		case members["creation_link"] != nil:
 			catalogWrites++
 			bodyHash = "sha256:" + lifecycleHash(raw)
 			if bodyHash != packet.CatalogInputBodySHA256 || !strings.HasSuffix(string(raw), "\n") || witnessReads != 2 {

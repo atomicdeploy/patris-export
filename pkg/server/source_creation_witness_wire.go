@@ -15,15 +15,21 @@ const (
 	sourceCreationWitnessMaxBody       = 32 << 10
 )
 
-type sourceCreationWitnessEnvelope struct {
+type sourceCreationWitnessIdentity struct {
 	Schema  string           `json:"schema"`
 	EventID string           `json:"event_id"`
 	Source  canonical.Source `json:"source"`
-	Payload struct {
-		Witness  sourceCreationLinkWitness  `json:"witness"`
-		Original sourceLifecycleRequest     `json:"original"`
-		Product  *sourceCreationPublicFacts `json:"product"`
-	} `json:"creation_link_witness_v1"`
+}
+
+type sourceCreationWitnessContent struct {
+	Witness  sourceCreationLinkWitness  `json:"witness"`
+	Original sourceLifecycleRequest     `json:"original"`
+	Product  *sourceCreationPublicFacts `json:"product"`
+}
+
+type sourceCreationWitnessEnvelope struct {
+	sourceCreationWitnessIdentity
+	Payload sourceCreationWitnessContent `json:"creation_link_witness"`
 }
 
 type sourceCreationWitnessSelector struct {
@@ -35,7 +41,7 @@ type sourceCreationWitnessSelector struct {
 
 type sourceCreationWitnessStatus struct {
 	sourceDeliveryReceiptRequest
-	Witness sourceCreationWitnessSelector `json:"creation_link_witness_status_v1"`
+	Witness sourceCreationWitnessSelector `json:"creation_link_witness_status"`
 }
 
 type sourceCreationWitnessPacket struct {
@@ -49,6 +55,13 @@ type sourceCreationWitnessPacket struct {
 // them from a current row. This is native pre-write custody, not broker/Telegram
 // admission or proof of a later Woo effect.
 func prepareSourceCreationWitnessPacket(linked sourceCreationLinkAdmission) (sourceCreationWitnessPacket, error) {
+	return encodeSourceCreationWitnessPacket(linked, false)
+}
+
+// Historical witness reservations retain their exact status selector bytes.
+// The old admission encoding is used only to verify the existing digest:
+// never return legacy admission bytes to a write caller.
+func encodeSourceCreationWitnessPacket(linked sourceCreationLinkAdmission, legacyStatusOnly bool) (sourceCreationWitnessPacket, error) {
 	i, w := linked.Item, linked.Witness
 	original := i.Event
 	if linked.Product == nil || !linked.Product.valid() || !validLifecycleText(w.SourceID) || !validLifecycleText(w.Dataset) ||
@@ -78,20 +91,33 @@ func prepareSourceCreationWitnessPacket(linked sourceCreationLinkAdmission) (sou
 		return sourceCreationWitnessPacket{}, errSourceProductLifecycleScope
 	}
 	source := canonical.Source{ID: w.SourceID, Dataset: w.Dataset, Revision: w.CatalogInputRevision}
-	envelope := sourceCreationWitnessEnvelope{Schema: sourceCreationWitnessSchema, EventID: w.CatalogEventID, Source: source}
-	envelope.Payload.Witness, envelope.Payload.Original = w, original
+	identity := sourceCreationWitnessIdentity{sourceCreationWitnessSchema, w.CatalogEventID, source}
+	content := sourceCreationWitnessContent{Witness: w, Original: original}
 	if linked.Product.Title != "" || linked.Product.Unit != "" || linked.Product.Weight != nil {
-		envelope.Payload.Product = linked.Product
+		content.Product = linked.Product
+	}
+	var envelope any = sourceCreationWitnessEnvelope{identity, content}
+	if legacyStatusOnly {
+		envelope = struct {
+			sourceCreationWitnessIdentity
+			Payload sourceCreationWitnessContent `json:"creation_link_witness_v1"`
+		}{identity, content}
 	}
 	body, err := json.Marshal(envelope)
 	if err != nil || len(body) > sourceCreationWitnessMaxBody {
 		return sourceCreationWitnessPacket{}, errSourceProductLifecycleScope
 	}
 	selector := sourceCreationWitnessSelector{w.EventID, w.EventSHA256, w.CatalogInputBodySHA256, "sha256:" + lifecycleHash(body)}
-	status, err := json.Marshal(sourceCreationWitnessStatus{
-		sourceDeliveryReceiptRequest: sourceDeliveryReceiptRequest{EventID: w.CatalogEventID, GeneratedAt: w.CatalogGeneratedAt, Source: source},
-		Witness:                      selector,
-	})
+	request := sourceDeliveryReceiptRequest{EventID: w.CatalogEventID, GeneratedAt: w.CatalogGeneratedAt, Source: source}
+	var statusRequest any = sourceCreationWitnessStatus{request, selector}
+	if legacyStatusOnly {
+		statusRequest = struct {
+			sourceDeliveryReceiptRequest
+			Witness sourceCreationWitnessSelector `json:"creation_link_witness_status_v1"`
+		}{request, selector}
+		body = nil
+	}
+	status, err := json.Marshal(statusRequest)
 	if err != nil {
 		return sourceCreationWitnessPacket{}, errSourceProductLifecycleScope
 	}

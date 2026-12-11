@@ -222,7 +222,7 @@ func lifecycleRequest(record *sourceProductCreation, operation sourceLifecycleOp
 	return encoded
 }
 
-// The closed per-row item in the existing creation_link_v1 carrier. The
+// The closed per-row item in the existing creation_link carrier. The
 // configured private adapter still owns selection and durable binding of the
 // actual first transmitted catalog body/coverage plus the typed Woo receipt.
 // This item alone proves neither receipt nor admission to the broker.

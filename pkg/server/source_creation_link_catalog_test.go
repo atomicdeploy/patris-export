@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/atomicdeploy/patris-export/pkg/canonical"
 	"github.com/atomicdeploy/patris-export/pkg/recordpipe"
+	"github.com/atomicdeploy/patris-export/pkg/updateout"
 )
 
 func fixtureCreationLinkCatalog(t *testing.T) (*sourceDeliveryOutbox, *time.Time) {
@@ -25,7 +27,7 @@ func fixtureCreationLinkCatalog(t *testing.T) (*sourceDeliveryOutbox, *time.Time
 func fixtureCreationLinkFrame(t *testing.T, prepared preparedCreationLinkCatalog) creationLinkCatalogFrame {
 	t.Helper()
 	var wrapper creationLinkCatalogWrapper
-	if json.Unmarshal([]byte(prepared.Selector.CreationLinkV1), &wrapper) != nil || wrapper.Schema != "patris.product-creation-link.v1" {
+	if json.Unmarshal([]byte(prepared.Selector.CreationLink), &wrapper) != nil || wrapper.Schema != "patris.product-creation-link.v1" {
 		t.Fatal("missing opaque typed frame")
 	}
 	raw, err := base64.StdEncoding.DecodeString(wrapper.FrameBase64)
@@ -60,20 +62,30 @@ func TestCreationLinkCatalogFreezesWireBytesAndDistinctRevisions(t *testing.T) {
 		t.Fatal("creation capture is not the exact old witness, independent of the catalog anchor")
 	}
 	var body struct {
-		CreationLink string           `json:"creation_link_v1"`
+		CreationLink string           `json:"creation_link"`
 		EventID      string           `json:"event_id"`
 		Source       canonical.Source `json:"source"`
 	}
-	if !bytes.HasSuffix(prepared.Body, []byte("\n")) || json.Unmarshal(prepared.Body, &body) != nil || body.CreationLink != prepared.Selector.CreationLinkV1 ||
-		body.EventID != frame.Catalog.EventID || prepared.Selector.CatalogInputBodySHA256 != "sha256:"+lifecycleHash(prepared.Body) || latest.Extensions != nil {
+	if !bytes.HasSuffix(prepared.Body, []byte("\n")) || json.Unmarshal(prepared.Body, &body) != nil || body.CreationLink != prepared.Selector.CreationLink ||
+		bytes.Contains(prepared.Body, []byte(`"creation_link_v1":`)) || body.EventID != frame.Catalog.EventID ||
+		prepared.Selector.CatalogInputBodySHA256 != "sha256:"+lifecycleHash(prepared.Body) || latest.Extensions != nil {
 		t.Fatal("exact prepared wire body, selector, or ordinary projection changed")
 	}
 	if body.Source.Extensions == nil || string((*body.Source.Extensions)["origin_hint"]) != `"fixture"` {
 		t.Fatal("typed encoding changed provider metadata in the catalog wire body")
 	}
+	for _, alias := range []string{"creation_link", "creation_link_v1"} {
+		clone := *latest
+		injected := canonical.JSONExtensions{alias: json.RawMessage(`"untrusted"`)}
+		clone.Extensions = &injected
+		badEvent := sourceSnapshotEvent(recordpipe.Result{Contract: &clone}, "kala.db", now.Add(-time.Millisecond))
+		if _, err := updateout.EncodeProductSyncWithCreationLink(cfg, badEvent, prepared.Selector.CreationLink); err == nil {
+			t.Fatalf("sender allowed preexisting %s to interfere with the owned field", alias)
+		}
+	}
 	status, err := prepared.Selector.marshalStatus()
 	var selector creationLinkCatalogSelector
-	if err != nil || json.Unmarshal(status, &selector) != nil || selector.CreationLinkV1 != body.CreationLink || selector.EventID != body.EventID ||
+	if err != nil || json.Unmarshal(status, &selector) != nil || selector.CreationLink != body.CreationLink || selector.EventID != body.EventID ||
 		selector.CatalogInputBodySHA256 != prepared.Selector.CatalogInputBodySHA256 || !selector.Source.SameIdentity(latest.Source) ||
 		selector.Source.Extensions != nil || selector.GeneratedAt != latest.GeneratedAt {
 		t.Fatal("status did not retain the sent body hash and exact input tuple")
@@ -84,6 +96,30 @@ func TestCreationLinkCatalogFreezesWireBytesAndDistinctRevisions(t *testing.T) {
 	editedBody, err := prepareCreationLinkCatalog(cfg, editedEvent, journal.state)
 	if err != nil || editedBody.Framed != 0 || editedBody.Required != 1 || fixtureCreationLinkFrame(t, editedBody).Coverage.RequiredBase64 != "AQ==" {
 		t.Fatalf("changed row should remain held, not mint a different creation: %v", err)
+	}
+}
+
+func TestCreationLinkHistoricalReservationCannotStartNewAdmission(t *testing.T) {
+	o, _ := fixtureCreationLinkCatalog(t)
+	p := fixtureReserveCreationLink(t, o)
+	anchor := o.productCreations.state.CatalogAnchors[p.Selector.CatalogInputBodySHA256]
+	// Generate only a fixture representing a snapshot already reserved by
+	// the previous encoder; no historical production bytes are modified.
+	oldBody := bytes.Replace(p.Body, []byte(`"creation_link":`), []byte(`"creation_link_v1":`), 1)
+	oldDigest := "sha256:" + lifecycleHash(oldBody)
+	anchor.StatusSelectorJSON = strings.Replace(anchor.StatusSelectorJSON, `"creation_link":`, `"creation_link_v1":`, 1)
+	anchor.StatusSelectorJSON = strings.Replace(anchor.StatusSelectorJSON, p.Selector.CatalogInputBodySHA256, oldDigest, 1)
+	selector, ok := anchor.selector()
+	if !ok || !selector.legacy() || selector.CatalogInputBodySHA256 != oldDigest {
+		t.Fatal("legacy quarantined admission could not be inspected")
+	}
+	active := o.state.Active
+	cfg := o.server.Config()
+	runtime := &protectedCreationLinkRuntime{destination: anchor.DestinationKey}
+	pending, delay := o.processAnchoredCreationInputLocked(cfg, runtime, active,
+		sourceDeliveryEntryContract(active), active.Event, cfg.SendUpdates, anchor, selector)
+	if !pending || delay != sourceDeliveryRetryMaximum || active.Attempts != 0 || active.OutcomeUnknown {
+		t.Fatal("a never-sent legacy reservation became a new write or lost its pending custody")
 	}
 }
 
@@ -184,7 +220,7 @@ func TestCreationLinkCatalogReservationIsAtomicAndSurvivesLatestAndRestart(t *te
 	retained := read.CatalogAnchors[read.Seen[lifecycleFixtureCode].CatalogAnchor]
 	selector, exact := retained.selector()
 	if !exact || sourceDeliveryEntryContract(reopened.state.Latest).EventID == selector.EventID || selector.CatalogInputBodySHA256 != digest ||
-		selector.CreationLinkV1 != prepared.Selector.CreationLinkV1 || retained.SenderCoverageSHA256 != prepared.SenderCoverageSHA256 {
+		selector.CreationLink != prepared.Selector.CreationLink || retained.SenderCoverageSHA256 != prepared.SenderCoverageSHA256 {
 		t.Fatal("newer coalesced slot or restart displaced the reserved selector")
 	}
 	witness, ok := findWitness(reopened, lifecycleFixtureCode, lifecycleFixtureID)
