@@ -1,0 +1,68 @@
+package server
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/atomicdeploy/patris-export/pkg/canonical"
+	"github.com/atomicdeploy/patris-export/pkg/recordpipe"
+)
+
+func TestCreationEditHoldRetainsPrivateProofAndProjectsUnrelatedRows(t *testing.T) {
+	const edited, removed, stable = "000002345", "000002346", "000002347"
+	s, path, cfg, baseline, start := protectedRuntimeFixture(t, "https://owner.invalid")
+	o, err := newSourceDeliveryOutbox(s, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observe := func(snapshot *canonical.Envelope, at time.Time) {
+		t.Helper()
+		if err := o.enqueueWithObservation(cfg, sourceSnapshotEvent(recordpipe.Result{Contract: snapshot}, "kala.db", at), at, at, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe(baseline, start)
+	at := start.Add(time.Second)
+	first := ackSnapshotAt(t, []canonical.Product{{ProductCode: "100001987"}, {ProductCode: edited, Name: "Original first row"}, {ProductCode: removed, Name: "Deleted later"}}, cfg.Canonical.SourceID, at)
+	observe(first, at)
+	immutable := o.productCreations.state.Seen[edited]
+	originalBody, _ := json.Marshal(immutable)
+	raw, ok := immutable.Witness.privateFirstRecord(edited)
+	linked, _ := json.Marshal(sourceCreationLinkForRecord(edited, immutable))
+	if !ok || raw.Name != "Original first row" || raw.RecordHash != immutable.Witness.RecordHash || strings.Contains(string(linked), "private_first_row") ||
+		strings.Contains(string(linked), "warehouse_stock") || strings.Contains(string(immutable.Delivery.EventBytes), "private_first_row") {
+		t.Fatal("first row is unavailable or escaped onto the lifecycle wire")
+	}
+	at = at.Add(time.Second)
+	replacement := ackSnapshotAt(t, []canonical.Product{{ProductCode: "100001987", Name: "updated unrelated row"}, {ProductCode: edited, Name: "Edited later"}, {ProductCode: stable, Name: "unaffected new row"}}, cfg.Canonical.SourceID, at)
+	observe(replacement, at)
+	o, err = newSourceDeliveryOutbox(s, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retained, _ := json.Marshal(o.productCreations.state.Seen[edited])
+	if string(retained) != string(originalBody) {
+		t.Fatal("coalescing or restart changed original event or private proof")
+	}
+	projected, holds, err := prepareUnanchoredCreationProjection(o.productCreations.state, replacement)
+	if err != nil || len(holds) != 2 || holds[0].Code != edited || holds[0].LatestRowHash == "" || holds[0].LatestRowHash == holds[0].FirstRowHash ||
+		holds[1].Code != removed || holds[1].LatestRowHash != "" {
+		t.Fatalf("edited and deleted first rows were not separated exactly: %v", err)
+	}
+	if canonical.ValidateEnvelopeIdentity(projected) != nil || projected.EventID == replacement.EventID || projected.Source.Revision == replacement.Source.Revision ||
+		len(projected.Products) != 2 || projected.Products[0].ProductCode != stable || projected.Products[1].Name != "updated unrelated row" ||
+		len(projected.DeletedCodes) != 0 || len(replacement.Products) != 3 || sourceDeliveryEntryID(o.state.Latest) != replacement.EventID || o.state.Active.Attempts != 0 {
+		t.Fatal("candidate lost unrelated data, manufactured tombstones or mutated the live slot")
+	}
+	if got := strings.Join(projected.QuarantinedCodes, ","); got != edited+","+removed {
+		t.Fatalf("quarantine must include exact unresolved Codes: %q", got)
+	}
+	// An older private record cannot obtain a first witness from the later row.
+	current := o.productCreations.state.Seen[edited]
+	current.Witness.PrivateRowJSON, current.Witness.PrivateRowSHA = "", ""
+	if candidate, _, err := prepareUnanchoredCreationProjection(o.productCreations.state, replacement); err == nil || candidate != nil {
+		t.Fatal("projection used absent original evidence")
+	}
+}

@@ -352,6 +352,22 @@ func validateSourceIdentity(source Source) error {
 	return nil
 }
 
+// VerifyProductRecordJSON verifies one locally retained canonical product and
+// its record hash. It does not assert catalog membership or receiver authority.
+func VerifyProductRecordJSON(data []byte) (*Product, error) {
+	if err := rejectDuplicateJSONFields(data); err != nil {
+		return nil, err
+	}
+	var product Product
+	if err := json.Unmarshal(data, &product); err != nil {
+		return nil, err
+	}
+	if err := validateProductIdentity(product, 0); err != nil {
+		return nil, err
+	}
+	return &product, nil
+}
+
 func validateProductIdentity(product Product, index int) error {
 	path := fmt.Sprintf("products[%d]", index)
 	if err := validateCode(path+".product_code", product.ProductCode); err != nil {

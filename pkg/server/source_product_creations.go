@@ -72,6 +72,8 @@ type sourceCreationWitness struct {
 	GeneratedAt     string `json:"generated_at"`
 	RecordHash      string `json:"record_hash"`
 	PublicFactsJSON string `json:"public_facts_json,omitempty"`
+	PrivateRowJSON  string `json:"private_first_row_json,omitempty"`
+	PrivateRowSHA   string `json:"private_first_row_sha256,omitempty"`
 }
 
 func (w *sourceCreationWitness) valid() bool {
@@ -82,6 +84,10 @@ func (w *sourceCreationWitness) valid() bool {
 		if _, ok := decodeSourceCreationPublicFacts(w.PublicFactsJSON); !ok {
 			return false
 		}
+	}
+	if (w.PrivateRowJSON == "") != (w.PrivateRowSHA == "") || len(w.PrivateRowJSON) > sourcePrivateFirstRowMaxBytes ||
+		(w.PrivateRowJSON != "" && w.PrivateRowSHA != "sha256:"+lifecycleHash([]byte(w.PrivateRowJSON))) {
+		return false
 	}
 	_, err := time.Parse(time.RFC3339Nano, w.GeneratedAt)
 	return err == nil
@@ -343,6 +349,9 @@ func (journal *sourceProductCreations) observeWithNativeHead(snapshot *canonical
 				creation.Witness = &sourceCreationWitness{
 					GeneratedAt: snapshot.GeneratedAt, RecordHash: product.RecordHash,
 					PublicFactsJSON: captureSourceCreationPublicFacts(product),
+				}
+				if journal.lifecycle.native != nil {
+					creation.Witness.sealPrivateFirstRecord(product)
 				}
 			}
 			additions[code] = creation

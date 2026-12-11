@@ -261,3 +261,13 @@ coverage. Check `source_delivery_outbox` in `/api/status`. Do not clear the
 queue, enlarge just the producer's limit, or substitute a current row as the
 original capture. Before production enrollment, coordinate an exact package,
 the actual WordPress receiver and broker, and an authorized no-replay test.
+
+In the protected native journal, new observations also retain a bounded private
+copy of the exact canonical first row and its byte digest. This copy is local
+evidence; it is not included in the original event, notification facts, witness
+request or viewer. It must not be used to publish stale inventory or prices.
+Older journals or rows over the private size bound have no such proof; the
+current row must not be used to fill the gap. A receiver qualification candidate
+can omit a never-anchored edited/deleted Code as explicit quarantine while
+preserving all unrelated rows. That candidate has no transport authority, and
+does not settle a previously admitted or ambiguous native operation.

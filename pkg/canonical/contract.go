@@ -431,6 +431,34 @@ func RetimeSnapshot(snapshot *Envelope, at time.Time) (*Envelope, error) {
 	return result, nil
 }
 
+// QuarantineSnapshotProducts derives a distinct candidate input while keeping
+// the original observation untouched. Quarantined Codes are not product rows,
+// tombstones or authority to make any change to an individual receiver SKU.
+func QuarantineSnapshotProducts(snapshot *Envelope, codes []string) (*Envelope, error) {
+	if err := ValidateEnvelopeIdentity(snapshot); err != nil {
+		return nil, err
+	}
+	blocked := make(map[string]bool, len(codes))
+	for _, code := range codes {
+		if err := validateCode("quarantined_codes", code); err != nil {
+			return nil, err
+		}
+		blocked[code] = true
+	}
+	result := cloneEnvelope(snapshot)
+	rows := result.Products[:0]
+	for _, row := range result.Products {
+		if !blocked[row.ProductCode] {
+			rows = append(rows, row)
+		}
+	}
+	result.Products = rows
+	result.QuarantinedCodes = normalizedWarnings(append(result.QuarantinedCodes, codes...))
+	result.Source.Revision = sourceRevision(result.Products, result.Categories, result.ExcludedCodes, result.QuarantinedCodes)
+	result.EventID = eventID(result)
+	return result, ValidateEnvelopeIdentity(result)
+}
+
 // ApplyAdditiveUpdate reconstructs an exact raw source view after an admitted
 // additive transport slice. It is not a general merge and never removes rows.
 func ApplyAdditiveUpdate(snapshot, delta *Envelope) (*Envelope, error) {
