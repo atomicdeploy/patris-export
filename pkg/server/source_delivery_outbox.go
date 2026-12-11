@@ -290,16 +290,17 @@ func (outbox *sourceDeliveryOutbox) captureProductObservationLocked(cfg appconfi
 		return errSourceProductCreations
 	}
 	journal := outbox.productCreations
+	var initialHead *sourceNativeCatalogHead
 	if journal.lifecycle != nil && journal.lifecycle.native != nil && journal.state.Seen == nil {
-		native := journal.lifecycle.native
-		if !native.matchesBaseline(snapshot) {
+		var err error
+		if initialHead, err = journal.lifecycle.native.initialCatalogHead(snapshot); err != nil {
 			// The watcher cannot silently seed against an out-of-date or
 			// repriced receiver copy and thereby hide a genuine new product.
 			return errSourceProductLifecycleScope
 		}
 	}
 	before := journal.captured
-	if err := journal.observeAt(snapshot, deleted, observedAt, queuedAt); err != nil {
+	if err := journal.observeWithNativeHead(snapshot, deleted, observedAt, queuedAt, initialHead); err != nil {
 		return err
 	}
 	if journal.captured > before {
@@ -591,6 +592,13 @@ func (outbox *sourceDeliveryOutbox) processOnce() (bool, time.Duration) {
 		}
 		switch probe.Status {
 		case sourceDeliveryReceiptApplied, sourceDeliveryReceiptSuperseded:
+			input := sourceDeliveryEntryContract(&entry)
+			confirmed := probe.Status == sourceDeliveryReceiptApplied && probe.PendingProducts == 0 && probe.DeferredProducts == 0 &&
+				input != nil && validateSourceDeliveryReceiptProbe(probe, input) == nil
+			if err := outbox.retainNativeCatalogHeadLocked(entry, confirmed); err != nil {
+				outbox.mu.Unlock()
+				return true, outbox.retryDelay(entry.ProbeAttempts)
+			}
 			pending, persistErr := outbox.completeActiveLocked(entry, probe.Source)
 			outbox.mu.Unlock()
 			if persistErr != nil {
@@ -668,6 +676,9 @@ func (outbox *sourceDeliveryOutbox) processOnce() (bool, time.Duration) {
 		completedSource := sourceDeliveryEntryContract(&entry).Source
 		if result.Delivery != nil {
 			completedSource = result.Delivery.Source
+		}
+		if err := outbox.retainNativeCatalogHeadLocked(entry, nativeCatalogReceiptComplete(result, sourceDeliveryEntryContract(&entry))); err != nil {
+			return true, outbox.retryDelay(entry.Attempts)
 		}
 		pending, err := outbox.completeActiveLocked(entry, completedSource)
 		if err != nil {

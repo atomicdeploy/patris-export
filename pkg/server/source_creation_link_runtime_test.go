@@ -106,6 +106,12 @@ func TestProtectedCreationLinkCoverageOverflowRetainsAllIdentities(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	o.productCreations.lifecycle.native.client = &http.Client{Transport: commandTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if !strings.HasSuffix(req.URL.Path, "/receipt") {
+			t.Error("coverage overflow wrote without a current raw prior receipt")
+		}
+		return nil, errors.New("fixture has no current receipt")
+	})}
 	observe := func(snapshot *canonical.Envelope, at time.Time) {
 		t.Helper()
 		event := sourceSnapshotEvent(recordpipe.Result{Contract: snapshot}, "kala.db", at)
@@ -335,6 +341,11 @@ func TestProtectedCreationLinkRestUnknownOnlyReadsAcrossRestart(t *testing.T) {
 	o = open()
 	if pending, _ := o.processOnce(); pending || counts() != [4]int{1, 1, 2, protectedCreationLinkProbeSaturation + 2} {
 		t.Fatal("restart replayed a completed protected write")
+	}
+	retainedHead, ok := o.productCreations.state.NativeHead.snapshot()
+	selector, selected := anchor.selector()
+	if !ok || !selected || retainedHead == nil || !retainedHead.Source.SameIdentity(selector.Source) || o.productCreations.state.NativeHead.Input.EventID != selector.EventID {
+		t.Fatal("positive original marker did not durably preserve the exact raw source view before releasing Active")
 	}
 }
 

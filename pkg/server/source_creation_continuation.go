@@ -21,11 +21,13 @@ const sourceCreationContinuationMaxBytes = 4 << 20
 // source projection, not its repriced Woo projection. No transport is installed
 // by this planner.
 type sourceCreationContinuation struct {
-	Schema   string                           `json:"schema"`
-	Prior    sourceDeliveryContractIdentity   `json:"prior"`
-	Original sourceDeliveryContractIdentity   `json:"original"`
-	Parts    []sourceCreationContinuationPart `json:"parts"`
-	Final    sourceDeliveryContractIdentity   `json:"final"`
+	Schema          string                           `json:"schema"`
+	Prior           sourceDeliveryContractIdentity   `json:"prior"`
+	Original        sourceDeliveryContractIdentity   `json:"original"`
+	Parts           []sourceCreationContinuationPart `json:"parts"`
+	Final           sourceDeliveryContractIdentity   `json:"final"`
+	Cursor          int                              `json:"cursor"`
+	FinalBodySHA256 string                           `json:"final_body_sha256"`
 }
 
 type sourceCreationContinuationPart struct {
@@ -53,7 +55,7 @@ func continuationTime(identity sourceDeliveryContractIdentity) (time.Time, bool)
 
 func (plan *sourceCreationContinuation) valid(original *canonical.Envelope) bool {
 	if plan == nil || original == nil || plan.Schema != sourceCreationContinuationSchema || plan.Original != continuationIdentity(original) ||
-		len(plan.Parts) == 0 || len(plan.Parts) > creationLinkCatalogRowsMax || !plan.Final.Source.SameIdentity(original.Source) ||
+		len(plan.Parts) == 0 || len(plan.Parts) > creationLinkCatalogRowsMax || plan.Cursor < 0 || plan.Cursor > len(plan.Parts) || !plan.Final.Source.SameIdentity(original.Source) ||
 		plan.Prior.Source.ID != original.Source.ID || plan.Prior.Source.Dataset != original.Source.Dataset {
 		return false
 	}
@@ -61,7 +63,7 @@ func (plan *sourceCreationContinuation) valid(original *canonical.Envelope) bool
 	prev, priorOK := continuationTime(plan.Prior)
 	observed, observedOK := continuationTime(plan.Original)
 	end, finalOK := continuationTime(plan.Final)
-	if err != nil || len(raw) > sourceCreationContinuationMaxBytes || !priorOK || !observedOK || !finalOK || !end.After(observed) {
+	if err != nil || len(raw) > sourceCreationContinuationMaxBytes || !priorOK || !observedOK || !finalOK || !end.After(observed) || !validDiscoveryDigest(plan.FinalBodySHA256) {
 		return false
 	}
 	final, err := canonical.RetimeSnapshot(original, end)
@@ -102,12 +104,19 @@ func (plan *sourceCreationContinuation) valid(original *canonical.Envelope) bool
 // a guessed or repriced Woo state cannot supply cumulative revision inputs.
 // The caller remains responsible for proving that receipt is the authoritative
 // current high water for this sender. Only isolated fixtures call this stage.
-func (outbox *sourceDeliveryOutbox) reserveCreationContinuationLocked(cfg appconfig.Config, prior *canonical.Envelope, receipt sourceDeliveryReceiptProbe) (*sourceCreationContinuation, error) {
+func (outbox *sourceDeliveryOutbox) reserveCreationContinuationLocked(cfg appconfig.Config, receipt sourceDeliveryReceiptProbe) (*sourceCreationContinuation, error) {
 	active, journal := outbox.state.Active, outbox.productCreations
 	if active == nil || journal == nil || journal.lifecycle == nil || journal.lifecycle.native == nil || active.CreationContinuation != nil ||
 		active.Attempts != 0 || active.OutcomeUnknown || active.State != "pending" || outbox.state.DestinationKey != sourceDeliveryDestinationKey(cfg) ||
-		prior == nil || receipt.Status != sourceDeliveryReceiptApplied || receipt.PendingProducts != 0 || receipt.DeferredProducts != 0 ||
-		validateSourceDeliveryReceiptProbe(receipt, prior) != nil {
+		receipt.Status != sourceDeliveryReceiptApplied || receipt.PendingProducts != 0 || receipt.DeferredProducts != 0 {
+		return nil, errSourceProductLifecycleScope
+	}
+	prior, valid := journal.state.NativeHead.snapshot()
+	if !valid {
+		return nil, errSourceProductLifecycleScope
+	}
+	priorInput := journal.state.NativeHead.Input
+	if validateSourceDeliveryReceiptProbe(receipt, &canonical.Envelope{EventID: priorInput.EventID, GeneratedAt: priorInput.GeneratedAt, Source: priorInput.Source}) != nil {
 		return nil, errSourceProductLifecycleScope
 	}
 	original := active.Event.SnapshotContract
@@ -115,7 +124,7 @@ func (outbox *sourceDeliveryOutbox) reserveCreationContinuationLocked(cfg appcon
 	if selected == nil || original == nil || selected.GeneratedAt != original.GeneratedAt || !selected.Source.SameIdentity(original.Source) {
 		return nil, errSourceProductLifecycleScope
 	}
-	plan, err := prepareCreationContinuation(cfg.SendUpdates, prior, original, journal.state)
+	plan, err := prepareCreationContinuation(cfg.SendUpdates, priorInput, prior, original, journal.state)
 	if err != nil {
 		return nil, err
 	}
@@ -129,14 +138,15 @@ func (outbox *sourceDeliveryOutbox) reserveCreationContinuationLocked(cfg appcon
 	return plan, nil
 }
 
-func prepareCreationContinuation(delivery updateout.Config, prior, original *canonical.Envelope, journal sourceProductCreationsState) (*sourceCreationContinuation, error) {
+func prepareCreationContinuation(delivery updateout.Config, priorInput sourceDeliveryContractIdentity, prior, original *canonical.Envelope, journal sourceProductCreationsState) (*sourceCreationContinuation, error) {
 	if canonical.ValidateEnvelopeIdentity(prior) != nil || canonical.ValidateEnvelopeIdentity(original) != nil ||
+		!priorInput.Source.SameIdentity(prior.Source) || priorInput.GeneratedAt != prior.GeneratedAt ||
 		prior.Source.ID != original.Source.ID || prior.Source.Dataset != original.Source.Dataset || prior.InputMode != original.InputMode ||
 		prior.LocalCurrency != original.LocalCurrency || prior.FormulaID != original.FormulaID ||
 		journal.Schema != sourceProductCreationLinkSchema || journal.SourceID != original.Source.ID || journal.Dataset != original.Source.Dataset || !validSourceProductCreations(journal) {
 		return nil, errSourceProductLifecycleScope
 	}
-	plan := &sourceCreationContinuation{Schema: sourceCreationContinuationSchema, Prior: continuationIdentity(prior), Original: continuationIdentity(original)}
+	plan := &sourceCreationContinuation{Schema: sourceCreationContinuationSchema, Prior: priorInput, Original: continuationIdentity(original)}
 	prev, _ := continuationTime(plan.Prior)
 	at, _ := continuationTime(plan.Original)
 	if !at.After(prev) {
@@ -180,6 +190,7 @@ func prepareCreationContinuation(delivery updateout.Config, prior, original *can
 	}
 	// This local override never changes the configured ordinary delivery mode.
 	delivery.Mode = "changes"
+	partBytes := 0
 	for len(pending) != 0 {
 		n := min(creationLinkItemMax, len(pending))
 		var part sourceCreationContinuationPart
@@ -218,6 +229,11 @@ func prepareCreationContinuation(delivery updateout.Config, prior, original *can
 		if n == 0 {
 			return nil, errSourceProductLifecycleScope
 		}
+		encoded, err := json.Marshal(part)
+		if err != nil || len(encoded) > sourceCreationContinuationMaxBytes-partBytes {
+			return nil, errSourceProductLifecycleScope
+		}
+		partBytes += len(encoded)
 		currentCategories, cumulative = nextCategories, nextProducts
 		plan.Parts = append(plan.Parts, part)
 		pending = pending[n:]
@@ -228,6 +244,11 @@ func prepareCreationContinuation(delivery updateout.Config, prior, original *can
 		return nil, err
 	}
 	plan.Final = continuationIdentity(final)
+	finalBytes, err := updateout.EncodeProductSync(delivery, updateout.Event{Type: "initial", Contract: final})
+	if err != nil {
+		return nil, err
+	}
+	plan.FinalBodySHA256 = "sha256:" + lifecycleHash(finalBytes)
 	if !plan.valid(original) {
 		return nil, errSourceProductLifecycleScope
 	}

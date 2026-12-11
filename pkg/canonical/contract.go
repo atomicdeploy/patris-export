@@ -431,6 +431,42 @@ func RetimeSnapshot(snapshot *Envelope, at time.Time) (*Envelope, error) {
 	return result, nil
 }
 
+// ApplyAdditiveUpdate reconstructs an exact raw source view after an admitted
+// additive transport slice. It is not a general merge and never removes rows.
+func ApplyAdditiveUpdate(snapshot, delta *Envelope) (*Envelope, error) {
+	if ValidateEnvelopeIdentity(snapshot) != nil || delta == nil || delta.EventType != "update" || delta.Schema != ContractName ||
+		len(delta.DeletedCodes) != 0 || delta.Source.ID != snapshot.Source.ID || delta.Source.Dataset != snapshot.Source.Dataset ||
+		delta.InputMode != snapshot.InputMode || delta.LocalCurrency != snapshot.LocalCurrency || delta.FormulaID != snapshot.FormulaID ||
+		delta.EventID != eventID(delta) {
+		return nil, fmt.Errorf("invalid additive canonical update")
+	}
+	when, err := time.Parse(time.RFC3339Nano, delta.GeneratedAt)
+	if err != nil {
+		return nil, err
+	}
+	combined := make(map[string]Product, len(snapshot.Products)+len(delta.Products))
+	for _, row := range snapshot.Products {
+		combined[row.ProductCode] = row
+	}
+	for _, row := range delta.Products {
+		if _, present := combined[row.ProductCode]; present {
+			return nil, fmt.Errorf("additive canonical update overlaps prior Code")
+		}
+		combined[row.ProductCode] = row
+	}
+	rows := make([]Product, 0, len(combined))
+	for _, row := range combined {
+		rows = append(rows, row)
+	}
+	result := NewCatalogEnvelope(rows, delta.Categories, delta.ExcludedCodes, delta.Source.Dataset, delta.Source.ID, when, delta.QuarantinedCodes...)
+	if result.Source.Revision != delta.Source.Revision {
+		return nil, fmt.Errorf("additive canonical update resulting revision differs")
+	}
+	result.InputMode, result.LocalCurrency, result.FormulaID, result.Source.Extensions = delta.InputMode, delta.LocalCurrency, delta.FormulaID, delta.Source.Extensions
+	result.EventID = eventID(result)
+	return result, ValidateEnvelopeIdentity(result)
+}
+
 func sourceRevision(products []Product, categories []Category, excludedCodes, quarantinedCodes []string) string {
 	revision, _ := sourceRevisionContext(context.Background(), products, categories, excludedCodes, quarantinedCodes)
 	return revision

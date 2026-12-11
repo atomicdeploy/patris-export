@@ -51,6 +51,7 @@ type sourceProductCreationsState struct {
 	// Reserved wire anchors are stored once per catalog body, not once per
 	// Code. They do not prove a successful send or Woo commit.
 	CatalogAnchors map[string]sourceCreationLinkAnchor `json:"catalog_anchors,omitempty"`
+	NativeHead     *sourceNativeCatalogHead            `json:"native_head,omitempty"`
 }
 
 type sourceProductCreation struct {
@@ -253,6 +254,9 @@ func validSourceProductCreations(state sourceProductCreationsState) bool {
 		(lifecycle && !validLifecycleText(state.LifecycleScope)) || state.Seen == nil || !validDiscoveryKey(state.SourceID) || !validDiscoveryKey(state.Dataset) {
 		return false
 	}
+	if state.NativeHead != nil && (!creationLink || state.NativeHead.Input.Source.ID != state.SourceID || state.NativeHead.Input.Source.Dataset != state.Dataset || !state.NativeHead.valid()) {
+		return false
+	}
 	for code, event := range state.Seen {
 		if !validDiscoveryKey(code) {
 			return false
@@ -301,12 +305,16 @@ func (journal *sourceProductCreations) observe(snapshot *canonical.Envelope, del
 }
 
 func (journal *sourceProductCreations) observeAt(snapshot *canonical.Envelope, deleted []canonical.Tombstone, observedAt, committedAt time.Time) error {
+	return journal.observeWithNativeHead(snapshot, deleted, observedAt, committedAt, nil)
+}
+
+func (journal *sourceProductCreations) observeWithNativeHead(snapshot *canonical.Envelope, deleted []canonical.Tombstone, observedAt, committedAt time.Time, initialHead *sourceNativeCatalogHead) error {
 	seed := journal.state.Seen == nil
 	candidate := journal.state
 	if seed {
 		candidate = sourceProductCreationsState{
 			Schema: journal.lifecycle.journalSchema(), SourceID: snapshot.Source.ID,
-			Dataset: snapshot.Source.Dataset, Seen: make(map[string]*sourceProductCreation),
+			Dataset: snapshot.Source.Dataset, Seen: make(map[string]*sourceProductCreation), NativeHead: initialHead,
 		}
 		if journal.lifecycle != nil {
 			candidate.LifecycleScope = journal.lifecycle.scope

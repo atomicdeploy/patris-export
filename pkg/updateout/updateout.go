@@ -888,6 +888,17 @@ func encode(cfg Config, event Event) ([]byte, string, error) {
 	return append(data, '\n'), "application/json; charset=utf-8", nil
 }
 
+// EncodeProductSync prepares the ordinary canonical JSON body without sending.
+func EncodeProductSync(cfg Config, event Event) ([]byte, error) {
+	cfg = Normalize(cfg)
+	contract := selectedContract(cfg, event)
+	if cfg.Format != "json" || contract == nil || contract.Schema != canonical.ContractName || event.Raw {
+		return nil, errInvalidDestination
+	}
+	data, _, err := encode(cfg, event)
+	return data, err
+}
+
 // EncodeProductSyncWithCreationLink prepares the exact catalog bytes for a
 // separately authorized creation-link admission. This performs no delivery.
 // REST and command WebSocket must consume these bytes without re-encoding.
