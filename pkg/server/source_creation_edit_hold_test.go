@@ -46,7 +46,8 @@ func TestCreationEditHoldRetainsPrivateProofAndProjectsUnrelatedRows(t *testing.
 	if string(retained) != string(originalBody) {
 		t.Fatal("coalescing or restart changed original event or private proof")
 	}
-	projected, holds, err := prepareUnanchoredCreationProjection(o.productCreations.state, replacement)
+	candidate, err := prepareUnanchoredCreationProjection(o.productCreations.state, replacement)
+	projected, holds := candidate.Snapshot, candidate.Holds
 	if err != nil || len(holds) != 2 || holds[0].Code != edited || holds[0].LatestRowHash == "" || holds[0].LatestRowHash == holds[0].FirstRowHash ||
 		holds[1].Code != removed || holds[1].LatestRowHash != "" {
 		t.Fatalf("edited and deleted first rows were not separated exactly: %v", err)
@@ -59,10 +60,28 @@ func TestCreationEditHoldRetainsPrivateProofAndProjectsUnrelatedRows(t *testing.
 	if got := strings.Join(projected.QuarantinedCodes, ","); got != edited+","+removed {
 		t.Fatalf("quarantine must include exact unresolved Codes: %q", got)
 	}
+	if strings.Join(candidate.RequiresCreation, ",") != stable || candidate.ordinarySnapshot() != nil {
+		t.Fatal("an untouched genuine Code could be materialized without its native marker")
+	}
+	withoutStable := ackSnapshotAt(t, []canonical.Product{{ProductCode: "100001987", Name: "next unrelated edit"}, {ProductCode: edited, Name: "Edited later"}}, cfg.Canonical.SourceID, at.Add(time.Second))
+	ordinaryCandidate, err := prepareUnanchoredCreationProjection(o.productCreations.state, withoutStable)
+	ordinary := ordinaryCandidate.ordinarySnapshot()
+	if err != nil || ordinary == nil || len(ordinaryCandidate.Holds) != 3 || len(ordinary.Products) != 1 || ordinary.Products[0].Name != "next unrelated edit" {
+		t.Fatalf("unrelated progress candidate was unable to hold all unresolved Codes: %v", err)
+	}
+	if _, err := o.reserveCreationLinkCatalog(); err != nil {
+		t.Fatal(err)
+	}
+	if anchored, err := prepareUnanchoredCreationProjection(o.productCreations.state, first); err == nil || anchored.ordinarySnapshot() != nil {
+		t.Fatal("an exact unchanged row with a reserved marker obtained ordinary authorization")
+	}
 	// An older private record cannot obtain a first witness from the later row.
-	current := o.productCreations.state.Seen[edited]
-	current.Witness.PrivateRowJSON, current.Witness.PrivateRowSHA = "", ""
-	if candidate, _, err := prepareUnanchoredCreationProjection(o.productCreations.state, replacement); err == nil || candidate != nil {
+	older := *immutable.Witness
+	older.PrivateRowJSON, older.PrivateRowSHA = "", ""
+	if !older.valid() {
+		t.Fatal("compatibility failed on a prior row without private evidence")
+	}
+	if _, ok := older.privateFirstRecord(edited); ok {
 		t.Fatal("projection used absent original evidence")
 	}
 }

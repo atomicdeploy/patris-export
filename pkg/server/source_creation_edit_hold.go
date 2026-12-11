@@ -43,42 +43,63 @@ type sourceCreationEditHold struct {
 	Condition     string `json:"condition"`
 }
 
+type sourceCreationHoldProjection struct {
+	Snapshot         *canonical.Envelope
+	Holds            []sourceCreationEditHold
+	RequiresCreation []string
+}
+
+func (p sourceCreationHoldProjection) ordinarySnapshot() *canonical.Envelope {
+	if len(p.RequiresCreation) != 0 {
+		return nil
+	}
+	return p.Snapshot
+}
+
 // prepareUnanchoredCreationProjection builds a candidate for joint receiver
 // verification only. It never writes to the catalog or changes either durable
 // state. An anchored or attempted creation may already be on the independent
 // native floor, so no projected ordinary input can omit it as if it were clear.
-func prepareUnanchoredCreationProjection(journal sourceProductCreationsState, latest *canonical.Envelope) (*canonical.Envelope, []sourceCreationEditHold, error) {
+func prepareUnanchoredCreationProjection(journal sourceProductCreationsState, latest *canonical.Envelope) (sourceCreationHoldProjection, error) {
 	if journal.Schema != sourceProductCreationLinkSchema || !validSourceProductCreations(journal) ||
 		canonical.ValidateEnvelopeIdentity(latest) != nil || latest.Source.ID != journal.SourceID || latest.Source.Dataset != journal.Dataset {
-		return nil, nil, errSourceProductLifecycleScope
+		return sourceCreationHoldProjection{}, errSourceProductLifecycleScope
 	}
 	rows := make(map[string]string, len(latest.Products))
 	for _, row := range latest.Products {
 		rows[row.ProductCode] = row.RecordHash
 	}
-	var holds []sourceCreationEditHold
+	result := sourceCreationHoldProjection{Snapshot: latest}
 	for code, record := range journal.Seen {
-		if record == nil || record.NativeWitness.catalogCommitted() || record.Delivery.State == "committed" || record.Witness.RecordHash == rows[code] {
+		if record == nil || record.NativeWitness.catalogCommitted() || record.Delivery.State == "committed" {
 			continue
 		}
 		if record.CatalogAnchor != "" || record.NativeWitness != nil || record.Delivery.State != "pending" || record.Delivery.Admissions != 0 {
-			return nil, nil, errSourceProductLifecycleScope
+			return sourceCreationHoldProjection{}, errSourceProductLifecycleScope
+		}
+		if record.Witness.RecordHash == rows[code] {
+			// An untouched genuine creation still needs its own protected
+			// native marker. A clear receiver floor alone is not permission
+			// to publish it through ordinary catalog delivery.
+			result.RequiresCreation = append(result.RequiresCreation, code)
+			continue
 		}
 		_, retained := record.Witness.privateFirstRecord(code)
 		if !retained {
 			// An old journal cannot populate original bytes from the current row.
-			return nil, nil, errSourceProductLifecycleScope
+			return sourceCreationHoldProjection{}, errSourceProductLifecycleScope
 		}
 		condition := "edited_before_anchor"
 		if rows[code] == "" {
 			condition = "not_in_latest_product_rows"
 		}
-		holds = append(holds, sourceCreationEditHold{code, record.EventID, record.Witness.RecordHash, rows[code], condition})
+		result.Holds = append(result.Holds, sourceCreationEditHold{code, record.EventID, record.Witness.RecordHash, rows[code], condition})
 	}
-	if len(holds) == 0 {
-		return latest, nil, nil
+	slices.Sort(result.RequiresCreation)
+	if len(result.Holds) == 0 {
+		return result, nil
 	}
-	slices.SortFunc(holds, func(a, b sourceCreationEditHold) int {
+	slices.SortFunc(result.Holds, func(a, b sourceCreationEditHold) int {
 		switch {
 		case a.Code < b.Code:
 			return -1
@@ -88,13 +109,14 @@ func prepareUnanchoredCreationProjection(journal sourceProductCreationsState, la
 			return 0
 		}
 	})
-	codes := make([]string, len(holds))
-	for i, hold := range holds {
+	codes := make([]string, len(result.Holds))
+	for i, hold := range result.Holds {
 		codes[i] = hold.Code
 	}
 	projection, err := canonical.QuarantineSnapshotProducts(latest, codes)
 	if err != nil {
-		return nil, nil, err
+		return sourceCreationHoldProjection{}, err
 	}
-	return projection, holds, nil
+	result.Snapshot = projection
+	return result, nil
 }

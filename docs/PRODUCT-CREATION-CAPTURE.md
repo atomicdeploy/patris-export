@@ -270,4 +270,6 @@ Older journals or rows over the private size bound have no such proof; the
 current row must not be used to fill the gap. A receiver qualification candidate
 can omit a never-anchored edited/deleted Code as explicit quarantine while
 preserving all unrelated rows. That candidate has no transport authority, and
-does not settle a previously admitted or ambiguous native operation.
+does not settle a previously admitted or ambiguous native operation. A
+candidate containing an untouched genuine creation still requires the
+protected marker sequence for that exact Code; it is not an ordinary input.
