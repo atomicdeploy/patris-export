@@ -165,3 +165,13 @@ probes, their limits, and production legacy journals and senders are unchanged.
 Runtime wiring must qualify the private capability, exclusive active attempt,
 anchored typed status and the Woo transaction before it can call this reservation
 and transmit the preserved bytes. A generic status does not authorize replay.
+
+For an explicitly enrolled issuer, the local witness projection only reads
+the exact Code/event pair in this reserved scope. It is not a public route and
+never substitutes current catalog or Woo data for the first capture. The typed
+status client uses the existing authenticated `/product-sync/receipt` endpoint
+for either catalog input transport. Positive status must match the stored
+selector, sender coverage, enrolled namespace, every original item and native
+marker. Legacy generic responses and unavailable or malformed outcomes give no
+authority to repeat a write. Neither read path is installed by the ordinary
+catalog runner; both still need the single owned and qualified runtime binding.

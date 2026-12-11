@@ -7,6 +7,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/atomicdeploy/patris-export/pkg/canonical"
 	"github.com/atomicdeploy/patris-export/pkg/updateout"
 )
 
@@ -128,8 +129,13 @@ func prepareCreationLinkCatalog(cfg updateout.Config, event updateout.Event, jou
 			return preparedCreationLinkCatalog{
 				Body: body,
 				Selector: creationLinkCatalogSelector{
-					sourceDeliveryReceiptRequest: sourceDeliveryReceiptRequest{EventID: input.EventID, GeneratedAt: input.GeneratedAt, Source: input.Source},
-					CreationLinkV1:               string(wrapper), CatalogInputBodySHA256: "sha256:" + lifecycleHash(body),
+					sourceDeliveryReceiptRequest: sourceDeliveryReceiptRequest{
+						EventID: input.EventID, GeneratedAt: input.GeneratedAt,
+						// The protected selector has a closed three-key source
+						// identity. The encoded catalog body keeps extensions.
+						Source: canonical.Source{ID: input.Source.ID, Dataset: input.Source.Dataset, Revision: input.Source.Revision},
+					},
+					CreationLinkV1: string(wrapper), CatalogInputBodySHA256: "sha256:" + lifecycleHash(body),
 				},
 				SenderCoverageSHA256: "sha256:" + lifecycleHash(append([]byte(creationLinkSenderDomain), coverageBytes...)),
 				Framed:               len(frame.Items), Required: nRequired,
