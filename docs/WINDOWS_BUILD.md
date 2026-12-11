@@ -160,3 +160,25 @@ pinned upstream pxlib commit, and does not package `libpxlib.dll`. MinGW runtime
 DLLs may still be required because the application itself uses CGO. For the
 complete backend contract and verification commands, see
 [Native pxlib backends](NATIVE-PXLIB-BACKENDS.md).
+## Local startup diagnostics
+
+For an explicitly approved isolated test or monitored cut, `patris-export
+serve --startup-diagnostic` emits JSON lines with `kind: "patris-startup"`
+to stderr. A trace line contains only a fixed stage, state, and optional
+closed error class and OS error number. It doesn't include the original
+error text, paths, configuration values, command arguments, or credentials.
+Ordinary error presentation is unchanged when this flag is omitted.
+
+Use the last completed stage plus the first failed stage to distinguish
+config load/config persist, character mapping, server construction, file
+watch, and transport serving. `http_serve: begin` is **not** a readiness
+receipt: verify the exact owned listener separately. The flag does not
+isolate or disable delivery itself; use explicitly safe inputs for an
+offline probe. Continue to treat all **non-trace** stdout/stderr as private
+when collecting an operational receipt.
+
+The managed Windows launcher recognizes the same flag in `ExtraArgs` and
+keeps only matching trace lines in a unique `*.startup-*.jsonl` file next
+to the launcher process state. It drains both child streams without
+keeping non-trace output. The receipt is bounded and does not authorize
+replay, rollback or any change to capture/delivery flags.

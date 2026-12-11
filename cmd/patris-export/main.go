@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -132,7 +133,11 @@ Supports Persian/Farsi encoding conversion and file watching.
 		if licenseCommandBypassesEnforcement(cmd) {
 			return nil
 		}
-		return licensing.Enforce(cmd.Context())
+		err := licensing.Enforce(cmd.Context())
+		if err != nil && cmd.Name() == "serve" && startupDiagnosticFor(cmd).failure("license", err) {
+			return errors.New("serve startup halted during license check")
+		}
+		return err
 	}
 
 	// Global flags
@@ -216,7 +221,21 @@ Supports Persian/Farsi encoding conversion and file watching.
 		Run:   runServe,
 	}
 	serveCmd.Short = "🌐 Start REST API and WebSocket server"
-	serveCmd.Args = cobra.MaximumNArgs(1)
+	serveCmd.Args = func(cmd *cobra.Command, args []string) error {
+		err := cobra.MaximumNArgs(1)(cmd, args)
+		if err != nil && startupDiagnosticFor(cmd).failure("arguments", err) {
+			return errors.New("serve startup halted during argument validation")
+		}
+		return err
+	}
+	serveCmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		if startupDiagnosticRequested(os.Args[1:]) {
+			(&startupDiagnostic{cmd.ErrOrStderr()}).failure("flags", err)
+			return errors.New("serve startup halted during flag parsing")
+		}
+		return err
+	})
+	serveCmd.Flags().Bool(startupDiagnosticFlag, false, "Report fixed startup stages and error classes to stderr for local diagnosis")
 	serveCmd.Flags().StringP("addr", "a", "", "Server address override (e.g., 127.0.0.1:8080 or :8080)")
 	serveCmd.Flags().String("host", "", "Host to bind: 127.0.0.1, 0.0.0.0, or an explicit interface")
 	serveCmd.Flags().Int("port", 0, "Port to listen on")
@@ -545,13 +564,23 @@ func cliIntro() string {
 }
 
 func effectiveConfig(cmd *cobra.Command) (*appconfig.Manager, appconfig.Config) {
+	return effectiveConfigWithDiagnostic(cmd, nil)
+}
+
+func effectiveConfigWithDiagnostic(cmd *cobra.Command, diagnostic *startupDiagnostic) (*appconfig.Manager, appconfig.Config) {
+	diagnostic.stage("config_load", "begin")
 	mgr, err := appconfig.LoadFiles(configFiles)
 	if err != nil {
-		errorColor.Printf("❌ Failed to load config: %v\n", err)
+		if !diagnostic.failure("config_load", err) {
+			errorColor.Printf("❌ Failed to load config: %v\n", err)
+		}
 		os.Exit(1)
 	}
+	diagnostic.stage("config_load", "ok")
+	diagnostic.stage("config_environment", "begin")
 	cfg := mgr.Get()
 	appconfig.ApplyEnv(&cfg)
+	diagnostic.stage("config_environment", "ok")
 
 	rootFlags := cmd.Root().PersistentFlags()
 	if !rootFlags.Changed("charmap") && charMapFile == "" {
@@ -592,12 +621,16 @@ func effectiveConfig(cmd *cobra.Command) (*appconfig.Manager, appconfig.Config) 
 		mappingFile = cfg.Transform.MappingFile
 	}
 	if strings.TrimSpace(cfg.Transform.MappingFile) != "" {
+		diagnostic.stage("transform_mapping", "begin")
 		loaded, err := recordmap.LoadFile(cfg.Transform.MappingFile)
 		if err != nil {
-			errorColor.Printf("❌ Failed to load transform mapping: %v\n", err)
+			if !diagnostic.failure("transform_mapping", err) {
+				errorColor.Printf("❌ Failed to load transform mapping: %v\n", err)
+			}
 			os.Exit(1)
 		}
 		cfg.Transform = recordmap.Merge(cfg.Transform, loaded)
+		diagnostic.stage("transform_mapping", "ok")
 	}
 	if !rootFlags.Changed("output") {
 		outputDir = cfg.Convert.Output
@@ -1531,12 +1564,15 @@ func init() {
 }
 
 func runServe(cmd *cobra.Command, args []string) {
-	configManager, cfg := effectiveConfig(cmd)
+	diagnostic := startupDiagnosticFor(cmd)
+	configManager, cfg := effectiveConfigWithDiagnostic(cmd, diagnostic)
 	if len(args) > 0 {
 		cfg.Database.Path = args[0]
 	}
 	if cfg.Database.Path == "" {
-		errorColor.Println("❌ No database file specified. Pass one to serve or set database.path in the config.")
+		if !diagnostic.failure("database_path", nil) {
+			errorColor.Println("❌ No database file specified. Pass one to serve or set database.path in the config.")
+		}
 		os.Exit(1)
 	}
 	dbFile := cfg.Database.Path
@@ -1574,27 +1610,38 @@ func runServe(cmd *cobra.Command, args []string) {
 		cfg.Server.IPC.Path = ipcPath
 	}
 	if !httpEnabled && !cfg.Server.IPC.Enabled {
-		errorColor.Println("At least one transport must be enabled. Use --http=true or --ipc.")
+		if !diagnostic.failure("transport_options", nil) {
+			errorColor.Println("At least one transport must be enabled. Use --http=true or --ipc.")
+		}
 		os.Exit(1)
 	}
 	if err := validateServeEventDelivery(watchFile, cfg); err != nil {
-		errorColor.Printf("❌ %v\n", err)
+		if !diagnostic.failure("event_delivery_options", err) {
+			errorColor.Printf("❌ %v\n", err)
+		}
 		os.Exit(1)
 	}
 	addr = cfg.Addr()
+	diagnostic.stage("config_persist", "begin")
 	if err := configManager.Replace(cfg); err != nil {
-		errorColor.Printf("❌ Failed to save effective config: %v\n", err)
+		if !diagnostic.failure("config_persist", err) {
+			errorColor.Printf("❌ Failed to save effective config: %v\n", err)
+		}
 		os.Exit(1)
 	}
+	diagnostic.stage("config_persist", "ok")
 
 	// Load character mapping if provided, otherwise use embedded default
 	var charMap converter.CharMapping
 	var err error
 
+	diagnostic.stage("character_map", "begin")
 	if charMapFile != "" {
 		charMap, err = converter.LoadCharMapping(charMapFile)
 		if err != nil {
-			errorColor.Printf("❌ Failed to load character mapping: %v\n", err)
+			if !diagnostic.failure("character_map", err) {
+				errorColor.Printf("❌ Failed to load character mapping: %v\n", err)
+			}
 			os.Exit(1)
 		}
 		converter.SetDefaultMapping(charMap)
@@ -1602,16 +1649,21 @@ func runServe(cmd *cobra.Command, args []string) {
 	} else {
 		infoColor.Println("ℹ️  Using embedded character mapping (Patris81 default)")
 	}
+	diagnostic.stage("character_map", "ok")
 
 	// Create server
+	diagnostic.stage("server_construct", "begin")
 	srv, err := server.NewServerWithOptions(dbFile, charMap, server.Options{
 		Config:  configManager,
 		Version: version.Current(),
 	}, !directAccess)
 	if err != nil {
-		errorColor.Printf("❌ Failed to create server: %v\n", err)
+		if !diagnostic.failure("server_construct", err) {
+			errorColor.Printf("❌ Failed to create server: %v\n", err)
+		}
 		os.Exit(1)
 	}
+	diagnostic.stage("server_construct", "ok")
 	defer srv.Close()
 
 	// Display temp file setting
@@ -1623,12 +1675,25 @@ func runServe(cmd *cobra.Command, args []string) {
 	// Start file watching if enabled
 	if watchFile {
 		// Parse debounce duration
-		debounceDuration := parseDebounceDuration(debounceStr)
+		var debounceDuration time.Duration
+		if diagnostic == nil {
+			debounceDuration = parseDebounceDuration(debounceStr)
+		} else {
+			debounceDuration, err = time.ParseDuration(debounceStr)
+			if err != nil {
+				diagnostic.failure("watch_options", err)
+				os.Exit(1)
+			}
+		}
+		diagnostic.stage("watch_start", "begin")
 
 		if err := srv.StartWatching(debounceDuration); err != nil {
-			errorColor.Printf("❌ Failed to start file watching: %v\n", err)
+			if !diagnostic.failure("watch_start", err) {
+				errorColor.Printf("❌ Failed to start file watching: %v\n", err)
+			}
 			os.Exit(1)
 		}
+		diagnostic.stage("watch_start", "ok")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -1636,9 +1701,12 @@ func runServe(cmd *cobra.Command, args []string) {
 
 	if cfg.Server.IPC.Enabled {
 		ipcServer := ipc.NewServer(cfg.Server.IPC.Path, embedded.NewServerHandler(srv))
+		diagnostic.stage("ipc_serve", "begin")
 		go func() {
 			if err := ipcServer.Serve(ctx); err != nil {
-				errorColor.Printf("IPC server error: %v\n", err)
+				if !diagnostic.failure("ipc_serve", err) {
+					errorColor.Printf("IPC server error: %v\n", err)
+				}
 				stop()
 			}
 		}()
@@ -1657,8 +1725,11 @@ func runServe(cmd *cobra.Command, args []string) {
 	infoColor.Printf("⚙️ Config: %s\n", configManager.Path())
 	infoColor.Println("📝 Press Ctrl+C to stop the server")
 
+	diagnostic.stage("http_serve", "begin")
 	if err := srv.Start(addr); err != nil {
-		errorColor.Printf("❌ Server error: %v\n", err)
+		if !diagnostic.failure("http_serve", err) {
+			errorColor.Printf("❌ Server error: %v\n", err)
+		}
 		os.Exit(1)
 	}
 }
