@@ -76,12 +76,12 @@ do not create a second WooCommerce product from this journal or publish a shell.
 ## Protected WordPress lifecycle handoff
 
 The legacy `/ws` `initial` and `update` frames are viewer snapshots/diffs, not
-creation signals. A client asking for the reserved `patris.lifecycle`
-subprotocol is rejected before receiving any viewer data. Connectors must
-require a positive, authenticated creation capability; absence or rejection
-must not fall back to `added`. A future WebSocket wake is not admission or
-acknowledgement; the consumer must use the existing journal and exactly bound
-receipts for durable delivery and recovery.
+creation signals. The optional [protected `patris.lifecycle` stream](PRODUCT-CREATION-STREAM.md)
+exposes V4 first captures directly to one machine consumer independently of
+per-product WordPress catalog commits. It never gives viewer snapshots or
+viewer command access. Connectors must require positive authenticated
+subprotocol negotiation and never substitute viewer `added`. The catalog
+write and its authoritative Woo receipt remain a separate lane.
 
 Ordinary startup leaves the lifecycle transport off; capture alone still uses
 `v2`. The WordPress Events adapter owns authentication,

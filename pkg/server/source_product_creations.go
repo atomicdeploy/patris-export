@@ -52,6 +52,7 @@ type sourceProductCreationsState struct {
 	// Code. They do not prove a successful send or Woo commit.
 	CatalogAnchors map[string]sourceCreationLinkAnchor `json:"catalog_anchors,omitempty"`
 	NativeHead     *sourceNativeCatalogHead            `json:"native_head,omitempty"`
+	Stream         *sourceCreationStreamState          `json:"lifecycle_stream,omitempty"`
 }
 
 type sourceProductCreation struct {
@@ -63,6 +64,7 @@ type sourceProductCreation struct {
 	Witness         *sourceCreationWitness `json:"capture_witness,omitempty"`
 	CatalogAnchor   string                 `json:"catalog_anchor,omitempty"`
 	NativeWitness   *sourceNativeWitness   `json:"native_witness,omitempty"`
+	StreamSequence  uint64                 `json:"stream_sequence,omitempty"`
 }
 
 // Store only the parts not already retained on the creation record itself.
@@ -138,6 +140,12 @@ func openSourceProductCreationsWithLifecycle(path string, binding *sourceLifecyc
 	}
 	if journal.state.Schema != binding.journalSchema() ||
 		binding != nil && journal.state.LifecycleScope != binding.scope {
+		return nil, errSourceProductLifecycleScope
+	}
+	// No in-place stream epoch creation from older V4 history. Never replace
+	// an existing stream's consumer or infer ordinals for prior entries.
+	if binding != nil && binding.stream != nil &&
+		(journal.state.Stream == nil || journal.state.Stream.ConsumerID != binding.stream.consumerID) {
 		return nil, errSourceProductLifecycleScope
 	}
 	for _, event := range journal.state.Seen {
@@ -277,7 +285,7 @@ func validSourceProductCreations(state sourceProductCreationsState) bool {
 			}
 		}
 	}
-	return validSourceCreationLinkAnchors(state)
+	return validSourceCreationLinkAnchors(state) && validSourceCreationStream(state)
 }
 
 func validDiscoveryKey(key string) bool {
@@ -324,6 +332,9 @@ func (journal *sourceProductCreations) observeWithNativeHead(snapshot *canonical
 		}
 		if journal.lifecycle != nil {
 			candidate.LifecycleScope = journal.lifecycle.scope
+			if journal.lifecycle.stream != nil {
+				candidate.Stream = &sourceCreationStreamState{ConsumerID: journal.lifecycle.stream.consumerID}
+			}
 		}
 	} else if candidate.SourceID != snapshot.Source.ID || candidate.Dataset != snapshot.Source.Dataset {
 		return errSourceProductCreations
@@ -378,10 +389,23 @@ func (journal *sourceProductCreations) observeWithNativeHead(snapshot *canonical
 	if !seed && len(additions) == 0 {
 		return nil
 	}
-	if journal.lifecycle != nil {
-		for code, event := range additions {
-			if event != nil {
+	var stream *sourceCreationStreamState
+	if candidate.Stream != nil && captured != 0 {
+		copy := *candidate.Stream
+		if uint64(captured) > ^uint64(0)-copy.Tail {
+			return errSourceProductLifecycleScope
+		}
+		stream = &copy
+		candidate.Stream = stream
+	}
+	if journal.lifecycle != nil && captured != 0 {
+		for _, code := range slices.Sorted(maps.Keys(additions)) {
+			if event := additions[code]; event != nil {
 				event.Delivery = newSourceLifecycleRecord(candidate, code, event, committedAt, journal.lifecycle.channels)
+				if stream != nil {
+					stream.Tail++
+					event.StreamSequence = stream.Tail
+				}
 			}
 		}
 	}
