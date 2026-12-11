@@ -15,6 +15,85 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Optional local receipt for the exact Go startup-stage projection. Other
+# child output is drained but never written anywhere by this collector.
+function Initialize-PatrisStartupDiagnosticCollector {
+    if ("Patris.Windows.StartupDiagnosticCollector" -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+namespace Patris.Windows {
+    public sealed class StartupDiagnosticCollector : IDisposable {
+        private readonly object gate = new object();
+        private readonly FileStream receipt;
+        private readonly ManualResetEvent completed = new ManualResetEvent(false);
+        private bool disposed;
+        private static readonly Regex Shape = new Regex(
+            "^\\{\"kind\":\"patris-startup\",\"stage\":\"(flags|arguments|license|config_load|config_environment|transform_mapping|database_path|transport_options|event_delivery_options|config_persist|character_map|server_construct|watch_options|watch_start|ipc_serve|http_serve)\",\"state\":(\"begin\"|\"ok\"|\"failed\",\"class\":\"(invalid|permission|not_found|json_syntax|json_type|os_error|other)\"(,\"errno\":[0-9]{1,10})?)\\}$",
+            RegexOptions.CultureInvariant);
+        public StartupDiagnosticCollector(string path) {
+            receipt = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
+        }
+        public void Start(Process process) {
+            StreamReader stderr = process.StandardError;
+            StreamReader stdout = process.StandardOutput;
+            ThreadPool.QueueUserWorkItem(delegate { Drain(stdout, false); });
+            ThreadPool.QueueUserWorkItem(delegate {
+                try { Drain(stderr, true); } finally { completed.Set(); }
+            });
+        }
+        private void Drain(StreamReader stream, bool inspect) {
+            char[] buffer = new char[2048];
+            StringBuilder line = new StringBuilder(240);
+            int budget = inspect ? 65536 : 0;
+            int kept = 0;
+            bool oversized = false;
+            try {
+                int count;
+                while ((count = stream.Read(buffer, 0, buffer.Length)) > 0) {
+                    for (int i = 0; i < count && budget > 0 && kept < 64; i++, budget--) {
+                        char c = buffer[i];
+                        if (c == '\n') {
+                            if (!oversized && Retain(line.ToString().TrimEnd('\r'))) kept++;
+                            line.Length = 0;
+                            oversized = false;
+                        } else if (line.Length < 240) {
+                            line.Append(c);
+                        } else {
+                            oversized = true;
+                        }
+                    }
+                }
+            } catch (IOException) {
+            } catch (ObjectDisposedException) { }
+        }
+        private bool Retain(string line) {
+            if (!Shape.IsMatch(line)) return false;
+            lock (gate) {
+                if (disposed) return false;
+                byte[] bytes = Encoding.ASCII.GetBytes(line + "\n");
+                receipt.Write(bytes, 0, bytes.Length);
+                receipt.Flush(true);
+                return true;
+            }
+        }
+        public bool WaitForReceiptDrain() { return completed.WaitOne(1200); }
+        public void Dispose() {
+            lock (gate) {
+                if (disposed) return;
+                disposed = true;
+                receipt.Dispose();
+            }
+        }
+    }
+}
+'@
+}
+
 function ConvertTo-ProcessArgument {
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value)
 
@@ -515,6 +594,14 @@ if ($ExtraArgsBase64) {
 }
 
 $arguments = @("serve", $DbPath, "--addr", $Address, "--debounce", $Debounce) + $extraArguments
+$startupDiagnosticEnabled = $false
+foreach ($arg in $extraArguments) {
+    if ($arg -ceq "--") { break }
+    if ($arg -ceq "--startup-diagnostic") { $startupDiagnosticEnabled = $true }
+    if ($arg -cmatch '^--startup-diagnostic=(.+)$') {
+        $startupDiagnosticEnabled = $Matches[1] -in @("1", "t", "true")
+    }
+}
 if (-not $ProcessStatePath) {
     $ProcessStatePath = Get-DefaultProcessStatePath -ExecutablePath $Executable
 }
@@ -607,6 +694,7 @@ $stateOwned = $false
 $officeChild = $null
 $officeReceipt = "$ProcessStatePath.reverse-ssh.json"
 $officeReceiptOwned = $false
+$startupCollector = $null
 
 try {
     $launchingState = [ordered]@{
@@ -632,10 +720,18 @@ try {
         $startInfo.Arguments = ($arguments | ForEach-Object {
             ConvertTo-ProcessArgument ([string]$_)
         }) -join " "
+        if ($startupDiagnosticEnabled) {
+            Initialize-PatrisStartupDiagnosticCollector
+            $diagnosticPath = "$ProcessStatePath.startup-$PID-$([Guid]::NewGuid().ToString('N')).jsonl"
+            $startupCollector = New-Object Patris.Windows.StartupDiagnosticCollector $diagnosticPath
+            $startInfo.RedirectStandardOutput = $true
+            $startInfo.RedirectStandardError = $true
+        }
         $process = [Diagnostics.Process]::Start($startInfo)
         if (-not $process) {
             throw "Unable to start Patris Export."
         }
+        if ($startupCollector) { $startupCollector.Start($process) }
         $startedPid = $process.Id
         $startedUtc = $process.StartTime.ToUniversalTime().ToString("O")
         $runningState = [ordered]@{
@@ -692,11 +788,15 @@ try {
                 }
             }
         }
+        if ($startupCollector -and !$startupCollector.WaitForReceiptDrain()) {
+            Write-Warning "Patris startup trace drain was not confirmed."
+        }
         exit $process.ExitCode
     } finally {
         Pop-Location
     }
 } finally {
+    if ($startupCollector) { $startupCollector.Dispose() }
     if ($officeChild) {
         try { $officeChild.Dispose() }
         catch {

@@ -65,6 +65,10 @@ jobs:
       shell: cmd
       run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\windows\Test-ScheduledTaskEnvironmentBridge.ps1
 
+    - name: Test opt-in startup diagnostic receipt
+      shell: cmd
+      run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\windows\Test-PatrisStartupDiagnosticCollector.ps1 -Executable .\build\patris-export-windows-amd64.exe
+
     - name: Audit and test optional pxlib backends
       shell: pwsh
       run: |
