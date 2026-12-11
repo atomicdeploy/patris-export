@@ -610,6 +610,12 @@ func validateSelectedCalculationInputs(product Product, path string) error {
 	return nil
 }
 
+// VerifyCategoryRecord checks the canonical contents and hash of a category.
+// The caller remains responsible for proving membership in a specific snapshot.
+func VerifyCategoryRecord(category Category) error {
+	return validateCategoryIdentity(category, 0)
+}
+
 func validateCategoryIdentity(category Category, index int) error {
 	path := fmt.Sprintf("categories[%d]", index)
 	if err := validateCode(path+".category_code", category.CategoryCode); err != nil {

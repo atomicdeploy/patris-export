@@ -76,6 +76,8 @@ type sourceCreationWitness struct {
 	PublicFactsJSON string `json:"public_facts_json,omitempty"`
 	PrivateRowJSON  string `json:"private_first_row_json,omitempty"`
 	PrivateRowSHA   string `json:"private_first_row_sha256,omitempty"`
+	StaffFactsJSON  string `json:"private_stream_facts_json,omitempty"`
+	StaffFactsSHA   string `json:"private_stream_facts_sha256,omitempty"`
 }
 
 func (w *sourceCreationWitness) valid() bool {
@@ -89,6 +91,9 @@ func (w *sourceCreationWitness) valid() bool {
 	}
 	if (w.PrivateRowJSON == "") != (w.PrivateRowSHA == "") || len(w.PrivateRowJSON) > sourcePrivateFirstRowMaxBytes ||
 		(w.PrivateRowJSON != "" && w.PrivateRowSHA != "sha256:"+lifecycleHash([]byte(w.PrivateRowJSON))) {
+		return false
+	}
+	if _, ok := w.streamStaffFacts(); !ok {
 		return false
 	}
 	_, err := time.Parse(time.RFC3339Nano, w.GeneratedAt)
@@ -285,7 +290,9 @@ func validSourceProductCreations(state sourceProductCreationsState) bool {
 				!validDiscoveryDigest(event.SourceRevision) || !validDiscoveryDigest(event.SnapshotEventID) ||
 				(lifecycle && !event.Delivery.valid(state, code, event)) || (!lifecycle && event.Delivery != nil) ||
 				(creationLink && !event.Witness.valid()) || (!creationLink && (event.Witness != nil || event.CatalogAnchor != "" || event.NativeWitness != nil)) ||
-				(event.NativeWitness != nil && event.CatalogAnchor == "") {
+				(event.NativeWitness != nil && event.CatalogAnchor == "") ||
+				(event.Witness != nil && event.Witness.StaffFactsJSON != "" &&
+					(state.Stream == nil || !state.Stream.TelegramGranted || event.StreamSequence == 0)) {
 				return false
 			}
 		}
@@ -349,6 +356,7 @@ func (journal *sourceProductCreations) observeWithNativeHead(snapshot *canonical
 	}
 	additions := make(map[string]*sourceProductCreation)
 	captured := 0
+	var categories map[string]*canonical.Category
 	record := func(code string, product *canonical.Product) {
 		if _, ok := candidate.Seen[code]; ok {
 			return
@@ -371,6 +379,12 @@ func (journal *sourceProductCreations) observeWithNativeHead(snapshot *canonical
 				}
 				if journal.lifecycle.native != nil {
 					creation.Witness.sealPrivateFirstRecord(product)
+					if candidate.Stream != nil && candidate.Stream.TelegramGranted && creation.Witness.PrivateRowJSON != "" {
+						if categories == nil {
+							categories = indexFirstCaptureCategories(snapshot.Categories)
+						}
+						creation.Witness.sealStreamStaffFacts(product, categories[product.CategoryCode])
+					}
 				}
 			}
 			additions[code] = creation

@@ -152,13 +152,13 @@ func (state sourceProductCreationsState) streamRecord(sequence uint64) (string, 
 }
 
 type sourceCreationStreamFrame struct {
-	Schema     string                     `json:"schema"`
-	Type       string                     `json:"type"`
-	Cursor     uint64                     `json:"cursor,string"`
-	Original   sourceLifecycleRequest     `json:"original"`
-	Capture    sourceCreationLinkCapture  `json:"capture"`
-	RecordHash string                     `json:"record_hash"`
-	Product    *sourceCreationPublicFacts `json:"product"`
+	Schema     string                       `json:"schema"`
+	Type       string                       `json:"type"`
+	Cursor     uint64                       `json:"cursor,string"`
+	Original   sourceLifecycleRequest       `json:"original"`
+	Capture    sourceCreationLinkCapture    `json:"capture"`
+	RecordHash string                       `json:"record_hash"`
+	Product    *sourceCreationStreamProduct `json:"product"`
 }
 
 type sourceCreationStreamStatus struct {
@@ -189,7 +189,17 @@ func sourceCreationFrameBytes(code string, record *sourceProductCreation) ([]byt
 	if !valid {
 		return nil, errSourceProductLifecycleScope
 	}
-	raw, err := json.Marshal(sourceCreationStreamFrame{sourceCreationStreamSchema, "creation", record.StreamSequence, item.Event, item.Capture, item.RecordHash, facts})
+	product := sourceCreationStreamProduct{sourceCreationPublicFacts: *facts}
+	if record.Witness.StaffFactsJSON != "" || record.Witness.StaffFactsSHA != "" {
+		staff, valid := record.Witness.streamStaffFacts()
+		row, exact := record.Witness.privateFirstRecord(code)
+		if !valid || !exact || (staff.CategoryCode != "" && staff.CategoryCode != row.CategoryCode) ||
+			(staff.Serial != "" && (staff.Serial != row.Serial || !validRecordedCreationSerial(staff.Serial, code))) {
+			return nil, errSourceProductLifecycleScope
+		}
+		product.CategoryCode, product.CategoryName, product.Serial = staff.CategoryCode, staff.CategoryName, staff.Serial
+	}
+	raw, err := json.Marshal(sourceCreationStreamFrame{sourceCreationStreamSchema, "creation", record.StreamSequence, item.Event, item.Capture, item.RecordHash, &product})
 	if err != nil || len(raw) > 32<<10 {
 		return nil, errSourceProductLifecycleScope
 	}
