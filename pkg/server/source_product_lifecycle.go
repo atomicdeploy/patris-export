@@ -70,7 +70,7 @@ func (binding *sourceLifecycleBinding) valid() bool {
 	hasLegacyExchange := (binding.exchange != nil) != (binding.creationLink != nil)
 	hasNativeExchange := binding.native != nil && binding.exchange == nil && binding.creationLink == nil
 	return (hasNativeExchange || (binding.native == nil && hasLegacyExchange)) && validLifecycleText(binding.scope) && validLifecycleChannels(binding.channels) &&
-		(binding.stream == nil || hasNativeExchange)
+		(binding.stream == nil || (hasNativeExchange && creationStreamChannelsMatch(binding.channels, binding.stream.notifyTelegram)))
 }
 
 func (binding *sourceLifecycleBinding) journalSchema() string {
@@ -176,6 +176,9 @@ func (entry *sourceLifecycleRecord) valid(state sourceProductCreationsState, cod
 	dec := json.NewDecoder(bytes.NewReader(entry.EventBytes))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&event) != nil || dec.Decode(new(any)) != io.EOF || !validLifecycleChannels(event.Channels) {
+		return false
+	}
+	if state.Stream != nil && !creationStreamChannelsMatch(event.Channels, state.Stream.TelegramGranted) {
 		return false
 	}
 	at, err := time.Parse(time.RFC3339Nano, event.OccurredAt)

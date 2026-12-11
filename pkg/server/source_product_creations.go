@@ -142,10 +142,15 @@ func openSourceProductCreationsWithLifecycle(path string, binding *sourceLifecyc
 		binding != nil && journal.state.LifecycleScope != binding.scope {
 		return nil, errSourceProductLifecycleScope
 	}
-	// No in-place stream epoch creation from older V4 history. Never replace
-	// an existing stream's consumer or infer ordinals for prior entries.
-	if binding != nil && binding.stream != nil &&
-		(journal.state.Stream == nil || journal.state.Stream.ConsumerID != binding.stream.consumerID) {
+	// No in-place stream epoch creation from older V4 history. Neither the
+	// consumer nor the admitted channels can be replaced inside an epoch.
+	// A grant-bearing epoch cannot fall back to silent capture on restart.
+	if binding != nil && binding.stream != nil {
+		if journal.state.Stream == nil || journal.state.Stream.ConsumerID != binding.stream.consumerID ||
+			journal.state.Stream.TelegramGranted != binding.stream.notifyTelegram {
+			return nil, errSourceProductLifecycleScope
+		}
+	} else if journal.state.Stream != nil && journal.state.Stream.TelegramGranted {
 		return nil, errSourceProductLifecycleScope
 	}
 	for _, event := range journal.state.Seen {
@@ -333,7 +338,10 @@ func (journal *sourceProductCreations) observeWithNativeHead(snapshot *canonical
 		if journal.lifecycle != nil {
 			candidate.LifecycleScope = journal.lifecycle.scope
 			if journal.lifecycle.stream != nil {
-				candidate.Stream = &sourceCreationStreamState{ConsumerID: journal.lifecycle.stream.consumerID}
+				candidate.Stream = &sourceCreationStreamState{
+					ConsumerID:      journal.lifecycle.stream.consumerID,
+					TelegramGranted: journal.lifecycle.stream.notifyTelegram,
+				}
 			}
 		}
 	} else if candidate.SourceID != snapshot.Source.ID || candidate.Dataset != snapshot.Source.Dataset {
