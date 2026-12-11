@@ -165,6 +165,9 @@ func (selector creationLinkCatalogSelector) marshalStatus() ([]byte, error) {
 type sourceCreationLinkAnchor struct {
 	StatusSelectorJSON   string `json:"status_selector_json"`
 	SenderCoverageSHA256 string `json:"sender_coverage_sha256"`
+	// This local binding is not part of the WP carrier. Older reservations
+	// without it may be read as evidence, never sent to the current destination.
+	DestinationKey string `json:"destination_key,omitempty"`
 }
 
 func (anchor sourceCreationLinkAnchor) selector() (creationLinkCatalogSelector, bool) {
@@ -212,7 +215,8 @@ func validSourceCreationLinkAnchors(state sourceProductCreationsState) bool {
 		selector, exact := anchor.selector()
 		frame, valid := anchor.frame(selector)
 		if !exact || !valid || !validDiscoveryDigest(digest) || digest != selector.CatalogInputBodySHA256 ||
-			frame.Catalog.SourceID != state.SourceID || frame.Catalog.Dataset != state.Dataset || catalogs[selector.EventID] {
+			frame.Catalog.SourceID != state.SourceID || frame.Catalog.Dataset != state.Dataset || catalogs[selector.EventID] ||
+			(anchor.DestinationKey != "" && !validDiscoveryDigest("sha256:"+anchor.DestinationKey)) {
 			return false
 		}
 		catalogs[selector.EventID] = true
@@ -281,7 +285,7 @@ func (outbox *sourceDeliveryOutbox) reserveCreationLinkCatalog() (preparedCreati
 	if err != nil {
 		return preparedCreationLinkCatalog{}, err
 	}
-	anchor := sourceCreationLinkAnchor{string(status), prepared.SenderCoverageSHA256}
+	anchor := sourceCreationLinkAnchor{StatusSelectorJSON: string(status), SenderCoverageSHA256: prepared.SenderCoverageSHA256, DestinationKey: outbox.state.DestinationKey}
 	frame, valid := anchor.frame(prepared.Selector)
 	if !valid {
 		return preparedCreationLinkCatalog{}, errSourceProductLifecycleScope
@@ -305,5 +309,6 @@ func (outbox *sourceDeliveryOutbox) reserveCreationLinkCatalog() (preparedCreati
 	if err := journal.persist(candidate); err != nil {
 		return preparedCreationLinkCatalog{}, err
 	}
+	outbox.signalProductLifecycle()
 	return prepared, nil
 }

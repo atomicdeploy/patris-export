@@ -34,7 +34,7 @@ type sourceLifecycleBinding struct {
 	scope        string
 	channels     []string
 	exchange     func(context.Context, sourceLifecycleOperation, []byte) (sourceLifecycleReply, error)
-	creationLink func(context.Context, sourceLifecycleOperation, []byte, sourceCreationLinkItem) (sourceLifecycleReply, error)
+	creationLink func(context.Context, sourceLifecycleOperation, []byte, sourceCreationLinkAdmission) (sourceLifecycleReply, error)
 }
 
 type sourceLifecycleOperation string
@@ -231,6 +231,15 @@ type sourceCreationLinkCapture struct {
 	GeneratedAt    string `json:"generated_at"`
 }
 
+// Every V4 issuer call has both the immutable event/capture item and the
+// independently retained local witness for its first catalog reservation.
+// It does not choose an issuer or supply credentials to a remote caller.
+type sourceCreationLinkAdmission struct {
+	Item    sourceCreationLinkItem
+	Witness sourceCreationLinkWitness
+	Product *sourceCreationPublicFacts
+}
+
 func sourceCreationLinkForRecord(code string, record *sourceProductCreation) sourceCreationLinkItem {
 	item := sourceCreationLinkItem{
 		Event:       lifecycleRequestValue(record, lifecycleAdmit),
@@ -358,8 +367,9 @@ func (outbox *sourceDeliveryOutbox) productLifecycleNextCheck() (time.Duration, 
 	}
 	var soonest time.Time
 	pending := false
+	destination := outbox.lifecycleWorkDestination()
 	for _, record := range outbox.productCreations.state.Seen {
-		if !productLifecycleWorkPending(record) {
+		if !outbox.productCreations.lifecycleWorkReady(record, destination) {
 			continue
 		}
 		if !pending || record.Delivery.NextAt.Before(soonest) {
@@ -371,6 +381,28 @@ func (outbox *sourceDeliveryOutbox) productLifecycleNextCheck() (time.Duration, 
 
 func productLifecycleWorkPending(record *sourceProductCreation) bool {
 	return record != nil && record.Delivery != nil && (record.Delivery.State == "pending" || record.Delivery.State == "probing")
+}
+
+func (outbox *sourceDeliveryOutbox) lifecycleWorkDestination() string {
+	if outbox.productCreations.lifecycle.creationLink == nil {
+		return ""
+	}
+	cfg := outbox.server.Config()
+	if !cfg.SendUpdates.CaptureProductCreations {
+		return ""
+	}
+	return sourceDeliveryDestinationKey(cfg)
+}
+
+func (j *sourceProductCreations) lifecycleWorkReady(record *sourceProductCreation, destination string) bool {
+	if !productLifecycleWorkPending(record) {
+		return false
+	}
+	if j.lifecycle.creationLink != nil {
+		return destination != "" && record.CatalogAnchor != "" && record.Witness != nil && record.Witness.PublicFactsJSON != "" &&
+			j.state.CatalogAnchors[record.CatalogAnchor].DestinationKey == destination
+	}
+	return true
 }
 
 // The durable reservation and receipt state belong to the existing journal;
@@ -386,9 +418,10 @@ func (outbox *sourceDeliveryOutbox) processProductLifecycleOnce(ctx context.Cont
 		return false, nil
 	}
 	now := outbox.now().UTC()
+	destination := outbox.lifecycleWorkDestination()
 	var code string
 	for key, record := range journal.state.Seen {
-		if !productLifecycleWorkPending(record) || record.Delivery.NextAt.After(now) {
+		if !journal.lifecycleWorkReady(record, destination) || record.Delivery.NextAt.After(now) {
 			continue
 		}
 		if code == "" || key < code {
@@ -400,6 +433,19 @@ func (outbox *sourceDeliveryOutbox) processProductLifecycleOnce(ctx context.Cont
 		return false, nil
 	}
 	record := *journal.state.Seen[code]
+	var linked sourceCreationLinkAdmission
+	if journal.lifecycle.creationLink != nil {
+		witness, ok := journal.creationLinkWitness(journal.lifecycle.scope, journal.state.SourceID, journal.state.Dataset, code, record.EventID, destination)
+		facts, validFacts := decodeSourceCreationPublicFacts(record.Witness.PublicFactsJSON)
+		if !ok || !validFacts {
+			outbox.mu.Unlock()
+			return false, errSourceProductLifecycleScope
+		}
+		linked = sourceCreationLinkAdmission{
+			Item: sourceCreationLinkForRecord(code, &record), Witness: witness,
+			Product: facts,
+		}
+	}
 	delivery := *record.Delivery
 	record.Delivery = &delivery
 	operation := lifecycleStatus
@@ -428,7 +474,7 @@ func (outbox *sourceDeliveryOutbox) processProductLifecycleOnce(ctx context.Cont
 	var reply sourceLifecycleReply
 	var exchangeErr error
 	if journal.lifecycle.creationLink != nil {
-		reply, exchangeErr = journal.lifecycle.creationLink(bounded, operation, request, sourceCreationLinkForRecord(code, &record))
+		reply, exchangeErr = journal.lifecycle.creationLink(bounded, operation, request, linked)
 	} else {
 		reply, exchangeErr = journal.lifecycle.exchange(bounded, operation, request)
 	}
@@ -446,7 +492,7 @@ func (outbox *sourceDeliveryOutbox) processProductLifecycleOnce(ctx context.Cont
 		result.State = "held"
 	} else if operation == lifecycleStatus && exchangeErr == nil && reply.Status == http.StatusNotFound && reply.VerifiedAbsent.matches(journal.lifecycle.scope, &record) {
 		result.State = "held"
-		if result.Admissions < lifecycleMaxAdmissions && result.StatusProbes < lifecycleMaxStatusProbes {
+		if journal.lifecycle.creationLink == nil && result.Admissions < lifecycleMaxAdmissions && result.StatusProbes < lifecycleMaxStatusProbes {
 			result.State = "pending"
 		}
 	} else if result.StatusProbes >= lifecycleMaxStatusProbes {

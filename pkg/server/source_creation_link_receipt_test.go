@@ -88,6 +88,11 @@ func TestCreationLinkReceiptUsesAuthenticatedExactStatusSelector(t *testing.T) {
 	}))
 	defer receiver.Close()
 	cfg.SendUpdates.URL = receiver.URL + "/wp-json/digitalogic/patris/product-sync"
+	if _, err := probeSourceCreationLinkReceipt(context.Background(), cfg, expected.Namespace, anchor); err == nil || requests.Load() != 0 {
+		t.Fatal("an anchor reserved for another destination escaped to the new route")
+	}
+	// This local fixture is now explicitly enrolled to the ephemeral endpoint.
+	anchor.DestinationKey = sourceDeliveryDestinationKey(cfg)
 	actual, err := probeSourceCreationLinkReceipt(context.Background(), cfg, expected.Namespace, anchor)
 	if err != nil || actual.CatalogInputBodySHA256 != expected.CatalogInputBodySHA256 || actual.ReceiverFloorSHA256 != expected.ReceiverFloorSHA256 ||
 		len(actual.Items) != 1 || actual.Items[0] != expected.Items[0] || requests.Load() != 1 {

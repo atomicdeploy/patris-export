@@ -66,18 +66,22 @@ type sourceCreationLinkWitness struct {
 func (outbox *sourceDeliveryOutbox) readCreationLinkWitness(scope, sourceID, dataset, code, eventID string) (sourceCreationLinkWitness, bool) {
 	outbox.mu.Lock()
 	defer outbox.mu.Unlock()
-	j := outbox.productCreations
+	return outbox.productCreations.creationLinkWitness(scope, sourceID, dataset, code, eventID, sourceDeliveryDestinationKey(outbox.server.Config()))
+}
+
+func (j *sourceProductCreations) creationLinkWitness(scope, sourceID, dataset, code, eventID, destinationKey string) (sourceCreationLinkWitness, bool) {
 	if j == nil || j.state.Schema != sourceProductCreationLinkSchema || !validLifecycleText(scope) || j.state.LifecycleScope != scope ||
-		j.state.SourceID != sourceID || j.state.Dataset != dataset {
+		j.state.SourceID != sourceID || j.state.Dataset != dataset || destinationKey == "" {
 		return sourceCreationLinkWitness{}, false
 	}
 	record := j.state.Seen[code]
-	if record == nil || record.Delivery == nil || !record.Witness.valid() || record.CatalogAnchor == "" || record.EventID != eventID {
+	if record == nil || record.Delivery == nil || !record.Witness.valid() || record.Witness.PublicFactsJSON == "" ||
+		record.CatalogAnchor == "" || record.EventID != eventID {
 		return sourceCreationLinkWitness{}, false
 	}
 	anchor := j.state.CatalogAnchors[record.CatalogAnchor]
 	selector, exact := anchor.selector()
-	if !exact || selector.Source.ID != sourceID || selector.Source.Dataset != dataset ||
+	if !exact || selector.Source.ID != sourceID || selector.Source.Dataset != dataset || anchor.DestinationKey != destinationKey ||
 		selector.CatalogInputBodySHA256 != record.CatalogAnchor {
 		return sourceCreationLinkWitness{}, false
 	}
@@ -97,7 +101,8 @@ func (outbox *sourceDeliveryOutbox) readCreationLinkWitness(scope, sourceID, dat
 // result and is not started by the ordinary catalog runner.
 func probeSourceCreationLinkReceipt(ctx context.Context, cfg appconfig.Config, namespace string, anchor sourceCreationLinkAnchor) (sourceCreationLinkReceipt, error) {
 	selector, exact := anchor.selector()
-	if !exact || !cfg.SendUpdates.CaptureProductCreations || !validLifecycleText(namespace) || selector.Source.ID != cfg.Canonical.SourceID {
+	if !exact || !cfg.SendUpdates.CaptureProductCreations || !validLifecycleText(namespace) || selector.Source.ID != cfg.Canonical.SourceID ||
+		anchor.DestinationKey == "" || anchor.DestinationKey != sourceDeliveryDestinationKey(cfg) {
 		return sourceCreationLinkReceipt{}, errSourceDeliveryReceiptProbe
 	}
 	if _, ok := anchor.frame(selector); !ok {
