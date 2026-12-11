@@ -143,7 +143,7 @@ The server validates the three scope values before offering a result.
 | Type | Direction | Other fields / meaning |
 |---|---|---|
 | `hello` | Server | `consumer_id`, `source_id`, `dataset`, `cursor` (last durable ACK, or `"0"`), optional `last_receipt` (the stored ACK object). Does not contain a snapshot. |
-| `creation` | Server | `cursor`; `original` with the exact four existing admission keys (`schema`, `event_id`, `event_sha256`, `event_base64`); `capture` with `snapshot_id`, `source_revision`, `generated_at`; `record_hash`; `product` with only the captured optional `title`, `unit`, and `weight`. The source and exact Product Code remain in the original event, with leading zeros unchanged. |
+| `creation` | Server | `cursor`; `original` with the exact four existing admission keys (`schema`, `event_id`, `event_sha256`, `event_base64`); `capture` with `snapshot_id`, `source_revision`, `generated_at`; `record_hash`; `product` with the captured optional `title`, `unit`, and `weight`, plus the private fields described below when granted. The source and exact Product Code remain in the original event, with leading zeros unchanged. |
 | `receipt_required` | Server | `cursor`, `event_id`, `event_sha256`, `frame_sha256`. For an unresolved original offer after reconnect, never includes the original bytes. |
 | `ack` | Client | Exactly `schema`, `type`, `cursor`, `event_id`, `event_sha256`, `frame_sha256`, and `admission_state: "committed"`. An ACK must come from the enrolled consumer's committed intake record, not from socket receipt, RAM, or a provider fallback. |
 | `resume` | Client | Only in response to `receipt_required`: same exact seven keys as ACK, with `type: "resume"` and `admission_state: "absent"`. The enrolled broker must prove exact absence in its authoritative intake with no in-flight commit. The server may return the same hash-matching bytes once per connection, for this cursor only, without modifying its reservation. |
@@ -157,6 +157,19 @@ outgoing creation frames to 32 KiB. Respond to normal WebSocket ping frames.
 The first-frame timeout is 5 seconds; an idle subscriber must stay connected
 to receive future observations. A malformed or mismatched command closes
 the socket, not the viewer or catalog service.
+
+With the explicit Telegram grant, new first observations may also carry
+`product.category_code` (up to 128 Unicode code points),
+`product.category_name` (up to 256, only alongside its exact code and from a
+unique hash-verified category in that same capture), and `product.serial`
+(up to 128, the recorded Patris serial, not a model or SKU). Missing, invalid
+or placeholder values are omitted. These are private stream facts: they do
+not widen the WordPress witness or include warehouse, stock or price inputs.
+They are sealed in the same journal write as the original capture. Existing
+captures are never enriched later, and existing offered frame bytes and
+receipts stay unchanged. After the first enriched capture, keep a reader
+that supports the optional journal fields for recovery; do not make an older
+binary accept the journal by stripping evidence or clearing its cursor.
 
 ## Delivery and recovery
 
