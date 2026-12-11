@@ -336,8 +336,10 @@ function Get-PatrisOfficeReversePlan {
 function New-PatrisOfficeSshEnvironment {
     # The launcher has imported Patris task credentials. Do not copy them,
     # agents, proxy variables, or any broker/provider credentials into SSH.
+    # Win32 OpenSSH resolves machine-wide OpenSSH data before argument
+    # handling/log initialization, even with -F none and a pinned user key.
     $keys = @("ALLUSERSPROFILE", "APPDATA", "HOME", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA",
-        "SystemDrive", "SystemRoot", "TEMP", "TMP", "USERDOMAIN", "USERNAME", "USERPROFILE", "WINDIR")
+        "ProgramData", "SystemDrive", "SystemRoot", "TEMP", "TMP", "USERDOMAIN", "USERNAME", "USERPROFILE", "WINDIR")
     $entries = @("PATH=$env:SystemRoot\System32;$env:SystemRoot\System32\OpenSSH")
     foreach ($key in $keys) {
         $value = [Environment]::GetEnvironmentVariable($key)
