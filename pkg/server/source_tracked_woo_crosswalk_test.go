@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -181,7 +182,7 @@ func TestTrackedWooCrosswalkBindsActualWireAndNativeAppliedReceipt(t *testing.T)
 		t.Fatal("typed applied receipt was not durably retained")
 	}
 	noSeal() // already received Woo evidence does not grant authority before exact tracked ACK
-	ackUpdate := func() *sourceTrackedProductPending {
+	ackUpdate := func() (*sourceTrackedProductPending, []byte) {
 		t.Helper()
 		p := o.productCreations.state.TrackedPending
 		raw, statusOnly, err := o.nextCreationStreamFrame()
@@ -191,11 +192,11 @@ func TestTrackedWooCrosswalkBindsActualWireAndNativeAppliedReceipt(t *testing.T)
 		if err := o.acknowledgeCreationStream(p.ack()); err != nil {
 			t.Fatal(err)
 		}
-		return p
+		return p, raw
 	}
-	ackUpdate() // original visible update cannot borrow receipt from the coalesced, exact row
+	_, predecessorRaw := ackUpdate() // original visible update cannot borrow receipt from the coalesced, exact row
 	noSeal()
-	actualUpdate := ackUpdate()
+	actualUpdate, actualRaw := ackUpdate()
 	o = open()
 	seal, ok := o.trackedWooCrosswalkLocked(cfg, rowCode)
 	if !ok {
@@ -228,6 +229,37 @@ func TestTrackedWooCrosswalkBindsActualWireAndNativeAppliedReceipt(t *testing.T)
 		}
 		defer f.Close()
 		if err := json.NewEncoder(f).Encode(seal); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if path := os.Getenv("PATRIS_EXPORT_TRACKED_WOO_CROSSWALK_WIRE"); path != "" {
+		// Pin this run to the already delivered signed fixture, then export
+		// the bytes as actually offered by the stream. Do not re-marshal the
+		// creation/update frames or skip the cursor-2 predecessor of cursor 3.
+		expectedPath := os.Getenv("PATRIS_EXPECT_TRACKED_WOO_CROSSWALK_FIXTURE")
+		expected, err := os.ReadFile(expectedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		emitted, err := json.Marshal(seal)
+		if err != nil || !bytes.Equal(append(emitted, '\n'), expected) {
+			t.Fatal("wire export did not produce the frozen crosswalk bytes")
+		}
+		type frame struct {
+			Label string `json:"label"`
+			SHA   string `json:"sha256"`
+			Raw   []byte `json:"raw_base64"`
+		}
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		if err := json.NewEncoder(file).Encode([]frame{
+			{"creation", lifecycleHash(firstRaw), firstRaw},
+			{"previous_update", lifecycleHash(predecessorRaw), predecessorRaw},
+			{"proof_update", lifecycleHash(actualRaw), actualRaw},
+		}); err != nil {
 			t.Fatal(err)
 		}
 	}
