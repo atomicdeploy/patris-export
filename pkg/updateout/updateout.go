@@ -70,6 +70,7 @@ type LifecycleStreamConfig struct {
 	NotifyTelegram   bool   `json:"notify_telegram,omitempty" yaml:"notify_telegram,omitempty" toml:"notify_telegram,omitempty"`
 	TrackUpdates     bool   `json:"track_updates,omitempty" yaml:"track_updates,omitempty" toml:"track_updates,omitempty"`
 	TrackWooEvidence bool   `json:"track_woo_evidence,omitempty" yaml:"track_woo_evidence,omitempty" toml:"track_woo_evidence,omitempty"`
+	StageTrackedWoo  bool   `json:"stage_tracked_woo,omitempty" yaml:"stage_tracked_woo,omitempty" toml:"stage_tracked_woo,omitempty"`
 }
 
 // ProductSyncSecretHeader is the single reserved machine-credential header

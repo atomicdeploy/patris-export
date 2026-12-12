@@ -276,9 +276,8 @@ type trackedWooCrosswalkSeal struct {
 	MAC     string `json:"hmac_sha256"`
 }
 
-// Read-only handoff for a future authenticated WordPress consumer. There is
-// deliberately no ingress, sender, new subscription, or live provider action
-// here. Bind the exact bytes with the existing designated Woo source secret;
+// Read-only proof construction for the authenticated WordPress consumer. Bind
+// the exact bytes with the existing designated Woo source secret;
 // no key value leaves its current Patris/WordPress trust boundary.
 func (outbox *sourceDeliveryOutbox) trackedWooCrosswalkLocked(cfg appconfig.Config, code string) (trackedWooCrosswalkSeal, bool) {
 	j := outbox.productCreations

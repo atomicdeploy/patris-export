@@ -27,6 +27,7 @@ func TestTrackedWooCrosswalkBindsActualWireAndNativeAppliedReceipt(t *testing.T)
 		Enabled: true, ConsumerID: streamTestConsumer, TokenEnv: streamTestTokenEnv, NotifyTelegram: true,
 		TrackUpdates: true, TrackWooEvidence: true,
 	}
+	cfg.Canonical.Pricing.Digitalogic.CommandWebSocketURL = "wss://owner.invalid/commands"
 	baseCode := "102001011"
 	rowCode := lifecycleFixtureCode
 	clock := baselineAt.Add(-time.Second)
@@ -222,6 +223,7 @@ func TestTrackedWooCrosswalkBindsActualWireAndNativeAppliedReceipt(t *testing.T)
 		checkMAC(seal.Payload, strings.Repeat("x", 40)) {
 		t.Fatal("HMAC did not bind the authenticated exact bytes")
 	}
+	beforeStale := o.productCreations.state
 	if path := os.Getenv("PATRIS_EXPORT_TRACKED_WOO_CROSSWALK_FIXTURE"); path != "" {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
@@ -273,6 +275,22 @@ func TestTrackedWooCrosswalkBindsActualWireAndNativeAppliedReceipt(t *testing.T)
 		t.Fatal(err)
 	}
 	noSeal() // even the exact same row cannot borrow an old commit after the raw catalog head changes
+	o.state.Active = newerEntry
+	if !o.prepareTrackedCatalogLocked(cfg, *newerEntry) {
+		t.Fatal("fresh catalog fixture did not actually transmit the same tracked row")
+	}
+	newerInput := sourceDeliveryEntryContract(newerEntry)
+	o.applyTrackedCatalogReceiptLocked(*newerEntry, sourceDeliveryReceiptProbe{
+		Schema: sourceDeliveryReceiptSchema, Status: sourceDeliveryReceiptApplied,
+		EventID: newerInput.EventID, GeneratedAt: newerInput.GeneratedAt, Source: newerInput.Source,
+		ObservedAt: clock.Add(time.Second).Format(time.RFC3339Nano),
+	})
+	o.state.Active = nil
+	if _, ok := o.trackedWooCrosswalkLocked(cfg, rowCode); !ok {
+		t.Fatal("fixture did not bind the same tracked update to a newer independently applied catalog")
+	}
+	sameUpdateNewCatalog := o.productCreations.state
 	observe(project("next visible change", "changed unrelated row", 2), true)
 	noSeal() // unchanged old receipt cannot clear the new visible revision
+	exerciseTrackedWooCustody(t, s, cfg, beforeStale, sameUpdateNewCatalog, applied, rowCode, seal)
 }

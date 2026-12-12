@@ -113,8 +113,8 @@ counts, never the product data itself.
 `send_updates.lifecycle_stream.track_woo_evidence` defaults to false. It
 requires tracked updates and the already scoped Patris-to-Woo source
 credential (at least 32 bytes). This is separate from edit-only notification
-admission. It does not expose a route, send an attestation, or change the
-tracked or catalog wire body.
+admission. It does not by itself send an attestation or change the tracked or
+catalog wire body.
 
 For an ordinary catalog dispatch, the outbox pins the current local tracked
 capture and explicitly transmitted row, independent catalog revision, exact
@@ -143,6 +143,22 @@ owner must authenticate it and independently reread the current native
 receipt, exact raw row and Woo ownership/projection under its delivery lock.
 The n8n owner separately rejects stale effects and requires a previously
 proved message reference.
+
+`send_updates.lifecycle_stream.stage_tracked_woo` separately opts in to
+the WordPress handoff; it defaults to false and requires `track_woo_evidence`
+and the existing protected, same-origin pricing command WSS. After ordinary
+catalog work, the same outbox worker stages only a current, tracked-ACKed,
+native-applied proof. It freezes the compact sealed JSON (no added newline)
+and one candidate identity in its existing durable creation journal before
+issuing `digitalogic_stage_patris_tracked_woo` with that exact string as
+`data.json`. A successful `queued` or `duplicate` receipt proves custody
+only. If the command result cannot be established, including across restart,
+it only calls `digitalogic_get_patris_tracked_woo_status` with the exact
+candidate, update and catalog IDs and sealed-byte SHA-256; it never
+automatically stages that update again, even after an exact `not_found`.
+There is no REST fallback, new subscriber, or Telegram action in this
+handoff. WordPress continues to independently verify Woo and own its
+notification dispatcher.
 
 Use WSS with normal certificate and peer verification, or use the loopback
 socket through an existing authenticated encrypted tunnel/relay that connects

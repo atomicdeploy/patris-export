@@ -105,7 +105,7 @@ func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox
 			return newSourceDeliveryOutboxWithLifecycle(server, path, binding)
 		}
 		if lifecycleStreamEnabled(cfg.SendUpdates) || lifecycleStreamTelegramRequested(cfg.SendUpdates) ||
-			(cfg.SendUpdates.LifecycleStream != nil && cfg.SendUpdates.LifecycleStream.TrackWooEvidence) {
+			(cfg.SendUpdates.LifecycleStream != nil && (cfg.SendUpdates.LifecycleStream.TrackWooEvidence || cfg.SendUpdates.LifecycleStream.StageTrackedWoo)) {
 			return nil, errSourceProductLifecycleScope
 		}
 	}
@@ -523,7 +523,7 @@ func (outbox *sourceDeliveryOutbox) start(ctx context.Context, group *sync.WaitG
 		}()
 	}
 	outbox.mu.Lock()
-	pending := outbox.state.Active != nil
+	pending := outbox.state.Active != nil || stageTrackedWooOn(outbox.productCreations)
 	outbox.mu.Unlock()
 	if pending {
 		outbox.signal()
@@ -542,6 +542,9 @@ func (outbox *sourceDeliveryOutbox) run(ctx context.Context) {
 		retry = nil
 		for {
 			pending, delay := outbox.processOnce()
+			if !pending && delay == 0 {
+				pending, delay = outbox.processTrackedWooOnce(ctx)
+			}
 			if !pending {
 				break
 			}
@@ -865,6 +868,13 @@ func (outbox *sourceDeliveryOutbox) status() map[string]interface{} {
 	}
 	if latest := outbox.state.Latest; latest != nil {
 		result["coalesced_latest"] = sourceDeliveryStatusEntry(latest)
+	}
+	if j := outbox.productCreations; stageTrackedWooOn(j) {
+		phase := ""
+		if j.state.TrackedWooOffer != nil {
+			phase = j.state.TrackedWooOffer.Phase
+		}
+		result["tracked_woo_custody"] = map[string]interface{}{"enabled": true, "reservation_phase": phase}
 	}
 	if journal := outbox.productCreations; journal != nil {
 		result["product_creation_capture"] = map[string]any{

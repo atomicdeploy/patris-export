@@ -20,6 +20,7 @@ type sourceCreationStreamConfig struct {
 	notifyTelegram   bool
 	trackUpdates     bool
 	trackWooEvidence bool
+	stageTrackedWoo  bool
 }
 
 func lifecycleStreamEnabled(cfg updateout.Config) bool {
@@ -47,20 +48,27 @@ func sameCreationStreamConfig(left, right *updateout.LifecycleStreamConfig) bool
 func protectedCreationStreamConfig(cfg appconfig.Config) (*sourceCreationStreamConfig, error) {
 	delivery := updateout.Normalize(cfg.SendUpdates)
 	if !lifecycleStreamEnabled(delivery) {
-		if lifecycleStreamTelegramRequested(delivery) || (delivery.LifecycleStream != nil && (delivery.LifecycleStream.TrackUpdates || delivery.LifecycleStream.TrackWooEvidence)) {
+		if lifecycleStreamTelegramRequested(delivery) || (delivery.LifecycleStream != nil &&
+			(delivery.LifecycleStream.TrackUpdates || delivery.LifecycleStream.TrackWooEvidence || delivery.LifecycleStream.StageTrackedWoo)) {
 			return nil, errSourceProductLifecycleScope
 		}
 		return nil, nil
 	}
 	stream := delivery.LifecycleStream
 	if !creationLinkEnabled(delivery) || (stream.TrackUpdates && !stream.NotifyTelegram) ||
-		(stream.TrackWooEvidence && !stream.TrackUpdates) || !validLifecycleText(stream.ConsumerID) || !portableEnvironmentReference(stream.TokenEnv) ||
+		(stream.TrackWooEvidence && !stream.TrackUpdates) || (stream.StageTrackedWoo && !stream.TrackWooEvidence) ||
+		!validLifecycleText(stream.ConsumerID) || !portableEnvironmentReference(stream.TokenEnv) ||
 		strings.EqualFold(stream.TokenEnv, delivery.ProductSyncSecretEnv) ||
 		strings.EqualFold(stream.TokenEnv, cfg.Canonical.Pricing.Digitalogic.BearerTokenEnv) {
 		return nil, errSourceProductLifecycleScope
 	}
+	if stream.StageTrackedWoo {
+		if _, err := commandEndpoints(cfg); err != nil {
+			return nil, errSourceProductLifecycleScope // never fall back to ordinary HTTPS or catalog command
+		}
+	}
 	config := &sourceCreationStreamConfig{consumerID: stream.ConsumerID, tokenEnv: stream.TokenEnv, notifyTelegram: stream.NotifyTelegram,
-		trackUpdates: stream.TrackUpdates, trackWooEvidence: stream.TrackWooEvidence}
+		trackUpdates: stream.TrackUpdates, trackWooEvidence: stream.TrackWooEvidence, stageTrackedWoo: stream.StageTrackedWoo}
 	source, owner, ok := protectedCreationLinkCredentials(cfg)
 	token := config.token()
 	if !ok || (config.trackWooEvidence && len(source) < 32) || token == "" || secureTokenEqual(token, source) || secureTokenEqual(token, owner) {
@@ -384,5 +392,11 @@ func (outbox *sourceDeliveryOutbox) acknowledgeCreationStream(ack sourceCreation
 			return err
 		}
 	}
-	return journal.persist(candidate)
+	if err := journal.persist(candidate); err != nil {
+		return err
+	}
+	if journal.lifecycle.stream.stageTrackedWoo {
+		outbox.signal() // applied catalog proof may already be waiting for this ACK
+	}
+	return nil
 }

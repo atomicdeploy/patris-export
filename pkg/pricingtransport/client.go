@@ -243,6 +243,25 @@ func (c *Client) call(ctx context.Context, command string, data any, write bool)
 			Code string `json:"code"`
 		} `json:"error"`
 	}
+	if command == trackedWooStageCommand || command == trackedWooStatusCommand {
+		fields := trackedObject(payload)
+		if !utf8.Valid(payload) || fields == nil || fields["id"] == nil || fields["event"] == nil || fields["success"] == nil {
+			c.discard(conn)
+			return nil, &Error{Code: "response_mismatch", OutcomeUnknown: write}
+		}
+		// The common WSS response allows extra fields. Do not let a
+		// case-insensitive alias override a custody/correlation field.
+		for key := range fields {
+			lower := strings.ToLower(key)
+			switch lower {
+			case "id", "event", "command", "success", "data", "error":
+				if key != lower {
+					c.discard(conn)
+					return nil, &Error{Code: "response_mismatch", OutcomeUnknown: write}
+				}
+			}
+		}
+	}
 	if typeID != websocket.TextMessage || json.Unmarshal(payload, &response) != nil || response.ID != id || response.Event != "response" || response.Success == nil || (*response.Success && response.Command != command) || (response.Command != "" && response.Command != command) {
 		c.discard(conn)
 		return nil, &Error{Code: "response_mismatch", OutcomeUnknown: write}
