@@ -49,10 +49,12 @@ const (
 	excelPricingSnapshotHeartbeatStale   = 5 * time.Second
 	excelPricingSnapshotSSEHeartbeat     = 15 * time.Second
 	excelPricingSnapshotEventHistory     = 256
-	// WinHTTP COM can buffer small chunks on an open response instead of
-	// raising OnResponseDataAvailable. Prefix each semantic SSE frame with an
-	// ignored comment large enough to cross that client-side delivery boundary.
+	// Keep the existing per-job SSE progress frame padding.
 	excelPricingSnapshotSSEFlushPadding = 4096
+	// The long-lived workbook listener can buffer a small semantic batch
+	// even after Flush. The native WinHTTP COM test delivers a complete
+	// event followed by a 24 KiB ignored comment while the response stays open.
+	excelPricingDurableSSEFlushPadding = 24 << 10
 )
 
 type excelPricingSnapshotStartRequest struct {
@@ -1143,16 +1145,28 @@ func (s *Server) handleGetExcelPricingEvents(w http.ResponseWriter, r *http.Requ
 		changed := store.changed
 		store.mu.Unlock()
 
+		var batch bytes.Buffer
 		for _, event := range pending {
 			if event.Sequence <= lastSent {
 				continue
 			}
-			if err := writeExcelPricingSnapshotSSE(w, event.Sequence, event.Kind, event); err != nil {
+			body, err := json.Marshal(event)
+			if err != nil {
 				return
 			}
+			fmt.Fprintf(&batch, "id: %d\nevent: %s\ndata: %s\n\n", event.Sequence, event.Kind, body)
 			lastSent = event.Sequence
 		}
-		if len(pending) > 0 {
+		if batch.Len() > 0 {
+			// Put complete events first, before the ignored padding, and
+			// write/flush them together. One comment per semantic batch
+			// avoids padding every replayed event or any idle heartbeat.
+			batch.WriteString(": ")
+			batch.WriteString(strings.Repeat(" ", excelPricingDurableSSEFlushPadding))
+			batch.WriteString("\n\n")
+			if _, err := w.Write(batch.Bytes()); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 		firstDelivery = false
