@@ -25,6 +25,7 @@ var errPricingCommandsUnavailable = &pricingtransport.Error{Code: "command_trans
 
 type pricingCommandConnection interface {
 	Catalog(context.Context) (json.RawMessage, error)
+	PrepareReceive(context.Context) error
 	Receive(context.Context, []byte) (json.RawMessage, error)
 	Close() error
 }

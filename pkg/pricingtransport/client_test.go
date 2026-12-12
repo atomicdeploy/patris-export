@@ -33,6 +33,39 @@ func testClient(t *testing.T, handler http.HandlerFunc) (*Client, *httptest.Serv
 	return client, server
 }
 
+func TestPrepareReceiveDistinguishesClosedUpgradeBeforeAnyCommand(t *testing.T) {
+	var allowed atomic.Bool
+	var commands atomic.Int32
+	client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if !allowed.Load() {
+			http.Error(w, "untrusted diagnostic not copied", http.StatusForbidden)
+			return
+		}
+		conn, err := (&websocket.Upgrader{Subprotocols: []string{Subprotocol}}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var request struct{ ID, Command string }
+		if conn.ReadJSON(&request) != nil {
+			return
+		}
+		commands.Add(1)
+		_ = conn.WriteJSON(map[string]any{"id": request.ID, "event": "response", "command": request.Command, "success": true, "data": map[string]any{}})
+	})
+	var failed *Error
+	if err := client.PrepareReceive(t.Context()); !errors.As(err, &failed) || failed.Code != "upgrade_auth_rejected" || failed.OutcomeUnknown {
+		t.Fatal("upgrade rejection was not a closed no-command diagnostic")
+	}
+	allowed.Store(true)
+	if err := client.PrepareReceive(t.Context()); err != nil || commands.Load() != 0 {
+		t.Fatal("connection preflight attempted a receive command")
+	}
+	if _, err := client.Receive(t.Context(), []byte(`{}`)); err != nil || commands.Load() != 1 {
+		t.Fatal("qualified socket did not execute exactly one later command")
+	}
+}
+
 func TestConnectionReuseExactEnvelopeAndAuthentication(t *testing.T) {
 	var connections atomic.Int32
 	envelope := "{\n  \"event_id\": \"exact<>&\", \"price\": 1.00,\n  \"creation_link\": \"{\\\"Code\\\":\\\"۰۰۱<&>\\\"}\"\n}"

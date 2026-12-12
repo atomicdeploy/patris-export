@@ -174,15 +174,25 @@ func (outbox *sourceDeliveryOutbox) processAnchoredCreationInputLocked(cfg appco
 		if err != nil || "sha256:"+lifecycleHash(body) != selector.CatalogInputBodySHA256 {
 			return true, sourceDeliveryRetryMaximum
 		}
+		write := outbox.prepareCreationWriteLocked(ctx, cfg, rt, active, body, "catalog_preflight_")
+		if write == nil {
+			return true, protectedWritePreflightRetry
+		}
+		defer write.close()
 		active.Attempts, active.OutcomeUnknown, active.State = 1, true, "attempting"
+		active.FailureCode = ""
 		if err := outbox.persistLocked(); err != nil {
 			return true, outbox.retryDelay(1)
 		}
 		// Even a successful transport response is not a native Woo marker.
 		// Only the next guarded read can advance active/latest.
-		outbox.protectedExchangeLocked(func() ([]byte, int, error) {
-			return rt.write(ctx, cfg, body, creationLinkReceiptMaxBytes)
+		answer, status, sendErr := outbox.protectedExchangeLocked(func() ([]byte, int, error) {
+			return write.write(ctx, cfg, body, creationLinkReceiptMaxBytes)
 		})
+		if outbox.state.Active == active && outbox.state.DestinationKey == rt.destination &&
+			(sendErr != nil || status != http.StatusOK) {
+			outbox.recordCreationFailureLocked(active, sourceCreationProtectedFailure("catalog_offer_", status, answer, sendErr, creationLinkReceiptMaxBytes))
+		}
 		return true, 0
 	}
 	if wait, ready := outbox.reserveProtectedProbeLocked(active); !ready {
@@ -258,6 +268,17 @@ func (outbox *sourceDeliveryOutbox) processNativeWitnessLocked(ctx context.Conte
 	if first && len(packet.Body) == 0 {
 		return sourceDeliveryRetryMaximum
 	}
+	var write *protectedCreationPreparedWrite
+	if first {
+		write = outbox.prepareCreationWriteLocked(ctx, cfg, rt, active, packet.Body, "witness_preflight_")
+		if write == nil {
+			return protectedWritePreflightRetry
+		}
+		defer write.close()
+		if journal.state.Seen[item.ProductCode] != row {
+			return outbox.retryDelay(1)
+		}
+	}
 	state := sourceNativeWitness{ExactStatusJSON: string(packet.Status)}
 	if !first {
 		state = *row.NativeWitness
@@ -278,7 +299,7 @@ func (outbox *sourceDeliveryOutbox) processNativeWitnessLocked(ctx context.Conte
 	}
 	answer, code, err := outbox.protectedExchangeLocked(func() ([]byte, int, error) {
 		if first {
-			return rt.write(ctx, cfg, packet.Body, lifecycleMaxReceiptBytes)
+			return write.write(ctx, cfg, packet.Body, lifecycleMaxReceiptBytes)
 		}
 		return rt.status(ctx, cfg, []byte(state.ExactStatusJSON), lifecycleMaxReceiptBytes)
 	})
@@ -290,11 +311,7 @@ func (outbox *sourceDeliveryOutbox) processNativeWitnessLocked(ctx context.Conte
 		// status. This is diagnostic evidence only. The original reservation,
 		// attempted bytes and read-only recovery remain unchanged.
 		if first || active.FailureCode == "" {
-			old := active.FailureCode
-			active.FailureCode = sourceCreationWitnessFailure(first, code, answer, err)
-			if outbox.persistLocked() != nil {
-				active.FailureCode = old
-			}
+			outbox.recordCreationFailureLocked(active, sourceCreationWitnessFailure(first, code, answer, err))
 		}
 		return outbox.retryDelay(max(1, state.Probes))
 	}
@@ -305,12 +322,8 @@ func (outbox *sourceDeliveryOutbox) processNativeWitnessLocked(ctx context.Conte
 	if err := journal.replaceLifecycleRecord(item.ProductCode, &confirmed); err != nil {
 		return outbox.retryDelay(1)
 	}
-	if strings.HasPrefix(active.FailureCode, "witness_offer_") || strings.HasPrefix(active.FailureCode, "witness_probe_") {
-		old := active.FailureCode
-		active.FailureCode = ""
-		if outbox.persistLocked() != nil {
-			active.FailureCode = old
-		}
+	if strings.HasPrefix(active.FailureCode, "witness_") {
+		outbox.recordCreationFailureLocked(active, "")
 	}
 	return 0
 }
@@ -320,6 +333,10 @@ func sourceCreationWitnessFailure(first bool, status int, answer []byte, err err
 	if first {
 		stage = "witness_offer_"
 	}
+	return sourceCreationProtectedFailure(stage, status, answer, err, lifecycleMaxReceiptBytes)
+}
+
+func sourceCreationProtectedFailure(stage string, status int, answer []byte, err error, limit int) string {
 	code := "receipt_mismatch"
 	if err != nil {
 		code = "transport_unavailable"
@@ -333,7 +350,7 @@ func sourceCreationWitnessFailure(first bool, status int, answer []byte, err err
 		var body struct {
 			Code string `json:"code"`
 		}
-		if len(answer) <= lifecycleMaxReceiptBytes && json.Unmarshal(answer, &body) == nil {
+		if len(answer) <= limit && json.Unmarshal(answer, &body) == nil {
 			code = closedWitnessFailureCode(body.Code, code)
 		}
 	}
@@ -347,10 +364,46 @@ func closedWitnessFailureCode(code, fallback string) string {
 	}
 	switch code {
 	case "closed", "request_cancelled", "invalid_envelope", "invalid_request", "invalid_configuration", "subprotocol_mismatch",
-		"connection_failed", "request_failed", "response_failed", "response_mismatch", "response_data_missing", "receiver_rejected":
+		"connection_failed", "upgrade_auth_rejected", "request_failed", "response_failed", "response_mismatch", "response_data_missing", "receiver_rejected",
+		"command_transport_unavailable":
 		return code
 	}
 	return fallback
+}
+
+const protectedWritePreflightRetry = 15 * time.Second
+
+// Dial/upgrade cannot execute a witness or catalog input. If it fails, keep
+// the original in pre-attempt state; only the connection can be tried again.
+// Once the first native write is reserved, all existing read-only recovery
+// fences stay in force, even for an authenticated command rejection.
+func (outbox *sourceDeliveryOutbox) prepareCreationWriteLocked(ctx context.Context, cfg appconfig.Config, rt *protectedCreationLinkRuntime, active *sourceDeliveryOutboxEntry, raw []byte, phase string) *protectedCreationPreparedWrite {
+	var write *protectedCreationPreparedWrite
+	_, _, err := outbox.protectedExchangeLocked(func() ([]byte, int, error) {
+		var err error
+		write, err = rt.prepareWrite(ctx, cfg, raw)
+		return nil, 0, err
+	})
+	if outbox.state.Active != active || outbox.state.DestinationKey != rt.destination {
+		write.close()
+		return nil
+	}
+	if err != nil {
+		outbox.recordCreationFailureLocked(active, sourceCreationProtectedFailure(phase, 0, nil, err, 0))
+		return nil
+	}
+	return write
+}
+
+func (outbox *sourceDeliveryOutbox) recordCreationFailureLocked(active *sourceDeliveryOutboxEntry, failure string) {
+	if active.FailureCode == failure {
+		return
+	}
+	old := active.FailureCode
+	active.FailureCode = failure
+	if outbox.persistLocked() != nil {
+		active.FailureCode = old
+	}
 }
 
 func (outbox *sourceDeliveryOutbox) protectedExchangeLocked(exchange func() ([]byte, int, error)) ([]byte, int, error) {
