@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"strings"
@@ -22,15 +23,16 @@ func TestTrackedProductRevisionUsesOneParentAndOnlyPermittedPatrisFacts(t *testi
 		t.Fatal(err)
 	}
 	observeCreationStreamFixture(t, o, cfg, base, at)
-	makeSnapshot := func(name string, stock int, when time.Time) *canonical.Envelope {
+	makeSnapshot := func(name string, stock int, when time.Time, extra ...map[string]interface{}) *canonical.Envelope {
 		t.Helper()
 		c := canonical.DefaultConfig()
 		c.SourceID = cfg.Canonical.SourceID
 		c.Pricing = pricingcatalog.Config{Mode: pricingcatalog.ModeDigitalogic, Digitalogic: pricingcatalog.DigitalogicConfig{BaseURL: "https://site.invalid"}}
-		_, out, e := canonical.TransformContext(t.Context(), []map[string]interface{}{
+		rows := append([]map[string]interface{}{
 			{"Code": lifecycleFixtureCode, "Name": name, "Serial": "test-series", "ALLANBAR": stock},
 			{"Code": base.Products[0].ProductCode, "Name": "existing baseline", "ALLANBAR": 1},
-		}, "kala.db", c, localPatrisCaptureProvider{}, when)
+		}, extra...)
+		_, out, e := canonical.TransformContext(t.Context(), rows, "kala.db", c, localPatrisCaptureProvider{}, when)
 		if e != nil || out.InputMode != canonical.InputModePatrisInputs {
 			t.Fatalf("fixture mode: %v", e)
 		}
@@ -131,4 +133,95 @@ func TestTrackedProductRevisionUsesOneParentAndOnlyPermittedPatrisFacts(t *testi
 			t.Fatal(err)
 		}
 	}
+	t.Run("journal and exact acknowledgement survive reconnect", func(t *testing.T) {
+		if ok, err := o.reserveTrackedProductRevision(false, lifecycleFixtureCode, changed); ok || err != nil {
+			t.Fatal("disabled path reserved a revision")
+		}
+		if ok, err := o.reserveTrackedProductRevision(true, lifecycleFixtureCode, changed); !ok || err != nil {
+			t.Fatalf("reserve first update: %v", err)
+		}
+		if ok, err := o.reserveTrackedProductRevision(true, lifecycleFixtureCode, later); ok || err != nil {
+			t.Fatal("unconfirmed revision replaced the original reservation")
+		}
+		reopen := func() {
+			t.Helper()
+			var err error
+			o, err = newSourceDeliveryOutbox(s, o.path)
+			if err != nil {
+				t.Fatalf("native journal reopen: %v", err)
+			}
+		}
+		reopen()
+		framed, receiptOnly, err := o.nextCreationStreamFrame()
+		if err != nil || receiptOnly || !bytes.Equal(framed, wire) {
+			t.Fatalf("exact update bytes not offered after restart: %v", err)
+		}
+		reopen()
+		selector, receiptOnly, err := o.nextCreationStreamFrame()
+		var status sourceCreationStreamStatus
+		if err != nil || !receiptOnly || json.Unmarshal(selector, &status) != nil || status.Type != "receipt_required" ||
+			status.Cursor != 2 || status.EventID != id || status.FrameSHA != lifecycleHash(wire) {
+			t.Fatal("reconnect reoffered or lost original reserved update")
+		}
+		ack := sourceCreationStreamAck{sourceCreationStreamSchema, "ack", 2, id, frame.Original.EventSHA256, lifecycleHash(wire), "committed"}
+		wrong := ack
+		wrong.FrameSHA = lifecycleHash(raw)
+		if err := o.acknowledgeCreationStream(wrong); err == nil {
+			t.Fatal("mismatched receipt advanced the cursor")
+		}
+		resume := ack
+		resume.Type, resume.AdmissionState = "resume", "absent"
+		recovered, err := o.resumeCreationStreamFrame(resume)
+		if err != nil || !bytes.Equal(recovered, wire) {
+			t.Fatalf("same exact update unavailable after authoritative absence: %v", err)
+		}
+		if err := o.acknowledgeCreationStream(ack); err != nil {
+			t.Fatal(err)
+		}
+		reopen()
+		if err := o.acknowledgeCreationStream(ack); err == nil {
+			t.Fatal("same acknowledgement advanced twice")
+		}
+		state := o.productCreations.state
+		record := state.Seen[lifecycleFixtureCode]
+		parentBytes, err := sourceCreationFrameBytes(lifecycleFixtureCode, record)
+		if err != nil || !bytes.Equal(parentBytes, raw) || state.TrackedPending != nil || record.TrackedHead == nil ||
+			record.TrackedHead.sourceTrackedProductRevisionHead != e.Current || record.TrackedHead.ack() != ack || state.Stream.Acked != 2 {
+			t.Fatal("acknowledged head not durable or original creation bytes changed")
+		}
+		if ok, err := o.reserveTrackedProductRevision(true, lifecycleFixtureCode, changed); ok || err != nil {
+			t.Fatal("already admitted exact observation was reserved again")
+		}
+		if ok, err := o.reserveTrackedProductRevision(true, lifecycleFixtureCode, later); !ok || err != nil ||
+			o.productCreations.state.TrackedPending.Revision.Previous != e.Current ||
+			o.productCreations.state.TrackedPending.Cursor != 3 {
+			t.Fatalf("next update did not chain from acknowledged head: %v", err)
+		}
+		// A genuine creation can be captured while an update has an
+		// unsettled cursor; it follows on the SAME stream, never overtakes
+		// the update and does not inherit the tracked product head.
+		const other = "000000998"
+		nextAt := at.Add(5 * time.Second)
+		next := makeSnapshot("Third safe title", 0, nextAt, map[string]interface{}{"Code": other, "Name": "Separate new product", "ALLANBAR": 1})
+		observeCreationStreamFixture(t, o, cfg, next, nextAt)
+		reopen()
+		if record := o.productCreations.state.Seen[other]; record == nil || record.StreamSequence != 4 || record.TrackedHead != nil {
+			t.Fatal("a mixed creation did not reserve the next exact cursor")
+		}
+		second := o.productCreations.state.TrackedPending
+		framed, receiptOnly, err = o.nextCreationStreamFrame()
+		if err != nil || receiptOnly || !bytes.Equal(framed, second.Frame) {
+			t.Fatalf("creation overtook the outstanding update: %v", err)
+		}
+		if err := o.acknowledgeCreationStream(second.ack()); err != nil {
+			t.Fatal(err)
+		}
+		reopen()
+		framed, receiptOnly, err = o.nextCreationStreamFrame()
+		var creation sourceCreationStreamFrame
+		if err != nil || receiptOnly || json.Unmarshal(framed, &creation) != nil || creation.Type != "creation" || creation.Cursor != 4 ||
+			creation.Original.EventID != sourceProductCreationID(cfg.Canonical.SourceID, "kala.db", other) {
+			t.Fatal("ordinary creation did not follow its actual durable mixed cursor")
+		}
+	})
 }

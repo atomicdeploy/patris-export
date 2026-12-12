@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/atomicdeploy/patris-export/pkg/appconfig"
 	"github.com/atomicdeploy/patris-export/pkg/updateout"
@@ -113,8 +115,11 @@ func (ack sourceCreationStreamAck) matchesOffer(record *sourceProductCreation, f
 func validSourceCreationStream(state sourceProductCreationsState) bool {
 	stream := state.Stream
 	if stream == nil {
+		if state.TrackedPending != nil {
+			return false
+		}
 		for _, record := range state.Seen {
-			if record != nil && record.StreamSequence != 0 {
+			if record != nil && (record.StreamSequence != 0 || record.TrackedHead != nil) {
 				return false
 			}
 		}
@@ -127,6 +132,7 @@ func validSourceCreationStream(state sourceProductCreationsState) bool {
 	}
 	ordinals := make(map[uint64]bool)
 	lastMatched := stream.LastReceipt == nil
+	var count uint64
 	for _, record := range state.Seen {
 		if record == nil {
 			continue
@@ -135,11 +141,40 @@ func validSourceCreationStream(state sourceProductCreationsState) bool {
 			return false
 		}
 		ordinals[record.StreamSequence] = true
+		count++
 		if record.StreamSequence == stream.Acked {
 			lastMatched = stream.LastReceipt.matches(record, stream.LastReceipt.FrameSHA)
 		}
+		if head := record.TrackedHead; head != nil {
+			if record.Witness == nil {
+				return false
+			}
+			at, e1 := time.Parse(time.RFC3339Nano, head.GeneratedAt)
+			first, e2 := time.Parse(time.RFC3339Nano, record.Witness.GeneratedAt)
+			if !stream.TelegramGranted || head.Cursor <= record.StreamSequence || head.Cursor > stream.Acked ||
+				ordinals[head.Cursor] || head.Revision == 0 || head.Revision > head.Cursor-record.StreamSequence ||
+				head.Revision > ^uint64(0)-count || e1 != nil || e2 != nil || !at.After(first) ||
+				!validDiscoveryDigest(head.SourceRevision) || !validDiscoveryDigest(head.RecordHash) || !validDiscoveryDigest(head.FactsSHA) ||
+				!validDiscoveryDigest("sha256:"+head.EventID) || !validDiscoveryDigest("sha256:"+head.EventSHA) ||
+				!validDiscoveryDigest("sha256:"+head.FrameSHA) || head.EventID == record.EventID {
+				return false
+			}
+			ordinals[head.Cursor] = true
+			count += head.Revision
+			if head.Cursor == stream.Acked {
+				lastMatched = head.ack() == *stream.LastReceipt
+			}
+		}
 	}
-	return lastMatched && uint64(len(ordinals)) == stream.Tail
+	if pending := state.TrackedPending; pending != nil {
+		if count == ^uint64(0) || ordinals[pending.Cursor] || !pending.valid(state) ||
+			(pending.Cursor == stream.Acked+1 && stream.OfferedFrameSHA != "" &&
+				stream.OfferedFrameSHA != lifecycleHash(pending.Frame)) {
+			return false
+		}
+		count++
+	}
+	return lastMatched && count == stream.Tail
 }
 
 func (state sourceProductCreationsState) streamRecord(sequence uint64) (string, *sourceProductCreation) {
@@ -219,6 +254,22 @@ func (outbox *sourceDeliveryOutbox) nextCreationStreamFrame() (raw []byte, recei
 	if stream.Acked == stream.Tail {
 		return nil, false, nil
 	}
+	if pending := journal.state.TrackedPending; pending != nil && pending.Cursor == stream.Acked+1 {
+		id := pending.ack()
+		if stream.OfferedFrameSHA != "" {
+			raw, err := json.Marshal(sourceCreationStreamStatus{sourceCreationStreamSchema, "receipt_required", id.Cursor,
+				id.EventID, id.EventSHA, id.FrameSHA})
+			return raw, true, err
+		}
+		candidate := journal.state
+		updated := *stream
+		updated.OfferedFrameSHA = id.FrameSHA
+		candidate.Stream = &updated
+		if err := journal.persist(candidate); err != nil {
+			return nil, false, err
+		}
+		return bytes.Clone(pending.Frame), false, nil
+	}
 	code, record := journal.state.streamRecord(stream.Acked + 1)
 	if record == nil || record.Delivery == nil || record.Witness == nil {
 		return nil, false, errSourceProductLifecycleScope
@@ -259,6 +310,14 @@ func (outbox *sourceDeliveryOutbox) resumeCreationStreamFrame(proof sourceCreati
 	if proof.Type != "resume" || proof.AdmissionState != "absent" || stream.OfferedFrameSHA == "" || proof.Cursor != stream.Acked+1 {
 		return nil, errSourceCreationStreamAck
 	}
+	if pending := journal.state.TrackedPending; pending != nil && pending.Cursor == proof.Cursor {
+		ack := pending.ack()
+		ack.Type, ack.AdmissionState = "resume", "absent"
+		if proof != ack || stream.OfferedFrameSHA != ack.FrameSHA {
+			return nil, errSourceCreationStreamAck
+		}
+		return bytes.Clone(pending.Frame), nil
+	}
 	code, record := journal.state.streamRecord(proof.Cursor)
 	if !proof.matchesOffer(record, stream.OfferedFrameSHA) || record.Witness == nil {
 		return nil, errSourceCreationStreamAck
@@ -281,11 +340,18 @@ func (outbox *sourceDeliveryOutbox) acknowledgeCreationStream(ack sourceCreation
 	if stream.OfferedFrameSHA == "" || ack.Cursor != stream.Acked+1 {
 		return errSourceCreationStreamAck
 	}
-	_, record := journal.state.streamRecord(ack.Cursor)
-	if !ack.matches(record, stream.OfferedFrameSHA) {
-		return errSourceCreationStreamAck
-	}
 	candidate := journal.state
+	if pending := candidate.TrackedPending; pending != nil && pending.Cursor == ack.Cursor {
+		if ack != pending.ack() || stream.OfferedFrameSHA != ack.FrameSHA {
+			return errSourceCreationStreamAck
+		}
+		candidate = candidate.withTrackedProductAck(ack)
+	} else {
+		_, record := candidate.streamRecord(ack.Cursor)
+		if !ack.matches(record, stream.OfferedFrameSHA) {
+			return errSourceCreationStreamAck
+		}
+	}
 	updated := *stream
 	updated.Acked, updated.OfferedFrameSHA, updated.LastReceipt = ack.Cursor, "", &ack
 	candidate.Stream = &updated
