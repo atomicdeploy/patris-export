@@ -73,6 +73,13 @@ func (s *Server) captureLocalPatrisCreation(ctx context.Context, options recordp
 	if current := localPatrisInputProof(journal); current == nil || current.Source.ID != proof.Source.ID || current.Source.Dataset != proof.Source.Dataset {
 		return nil
 	}
+	// This optional observer never waits for Woo or catalog pricing, and a
+	// failure must not stop ordinary capture/delivery for this same snapshot.
+	reorderWake, reorderErr := journal.observeStockReorder(raw, snapshot, observed, allowTrackedUpdate)
+	outbox.stockReorderUnavailable = reorderErr != nil
+	if reorderWake {
+		outbox.signalCreationStream()
+	}
 	before := journal.captured
 	if err := journal.observeWithInputProof(snapshot, nil, observed, time.Now(), nil, proof); err != nil {
 		return err

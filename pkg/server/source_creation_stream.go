@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"strings"
 	"time"
@@ -15,12 +16,13 @@ import (
 const sourceCreationStreamSchema = "patris.product-creation-stream.v1"
 
 type sourceCreationStreamConfig struct {
-	consumerID       string
-	tokenEnv         string
-	notifyTelegram   bool
-	trackUpdates     bool
-	trackWooEvidence bool
-	stageTrackedWoo  bool
+	consumerID        string
+	tokenEnv          string
+	notifyTelegram    bool
+	trackUpdates      bool
+	trackWooEvidence  bool
+	stageTrackedWoo   bool
+	trackStockReorder bool
 }
 
 func lifecycleStreamEnabled(cfg updateout.Config) bool {
@@ -49,7 +51,7 @@ func protectedCreationStreamConfig(cfg appconfig.Config) (*sourceCreationStreamC
 	delivery := updateout.Normalize(cfg.SendUpdates)
 	if !lifecycleStreamEnabled(delivery) {
 		if lifecycleStreamTelegramRequested(delivery) || (delivery.LifecycleStream != nil &&
-			(delivery.LifecycleStream.TrackUpdates || delivery.LifecycleStream.TrackWooEvidence || delivery.LifecycleStream.StageTrackedWoo)) {
+			(delivery.LifecycleStream.TrackUpdates || delivery.LifecycleStream.TrackWooEvidence || delivery.LifecycleStream.StageTrackedWoo || delivery.LifecycleStream.TrackStockReorder)) {
 			return nil, errSourceProductLifecycleScope
 		}
 		return nil, nil
@@ -68,7 +70,8 @@ func protectedCreationStreamConfig(cfg appconfig.Config) (*sourceCreationStreamC
 		}
 	}
 	config := &sourceCreationStreamConfig{consumerID: stream.ConsumerID, tokenEnv: stream.TokenEnv, notifyTelegram: stream.NotifyTelegram,
-		trackUpdates: stream.TrackUpdates, trackWooEvidence: stream.TrackWooEvidence, stageTrackedWoo: stream.StageTrackedWoo}
+		trackUpdates: stream.TrackUpdates, trackWooEvidence: stream.TrackWooEvidence, stageTrackedWoo: stream.StageTrackedWoo,
+		trackStockReorder: stream.TrackStockReorder}
 	source, owner, ok := protectedCreationLinkCredentials(cfg)
 	token := config.token()
 	if !ok || (config.trackWooEvidence && len(source) < 32) || token == "" || secureTokenEqual(token, source) || secureTokenEqual(token, owner) {
@@ -127,7 +130,7 @@ func (ack sourceCreationStreamAck) matchesOffer(record *sourceProductCreation, f
 func validSourceCreationStream(state sourceProductCreationsState) bool {
 	stream := state.Stream
 	if stream == nil {
-		if state.TrackedPending != nil {
+		if state.TrackedPending != nil || state.StockReorder != nil {
 			return false
 		}
 		for _, record := range state.Seen {
@@ -193,7 +196,28 @@ func validSourceCreationStream(state sourceProductCreationsState) bool {
 				stream.OfferedFrameSHA != lifecycleHash(pending.Frame)) {
 			return false
 		}
+		ordinals[pending.Cursor] = true
 		count++
+	}
+	if stock := state.StockReorder; stock != nil {
+		if !stock.valid(state) || stock.AckCount > ^uint64(0)-count {
+			return false
+		}
+		count += stock.AckCount
+		if ack := stock.LastAck; ack != nil {
+			if ordinals[ack.Cursor] {
+				return false
+			}
+			if ack.Cursor == stream.Acked {
+				lastMatched = *ack == *stream.LastReceipt
+			}
+		}
+		if pending := stock.Pending; pending != nil {
+			if count == ^uint64(0) || ordinals[pending.Cursor] {
+				return false
+			}
+			count++
+		}
 	}
 	return lastMatched && count == stream.Tail
 }
@@ -269,6 +293,10 @@ func (outbox *sourceDeliveryOutbox) nextCreationStreamFrame() (raw []byte, recei
 }
 
 func (outbox *sourceDeliveryOutbox) nextCreationStreamFrameForConsumer(tracked bool) (raw []byte, receiptOnly bool, err error) {
+	return outbox.nextCreationStreamFrameForCapabilities(tracked, false)
+}
+
+func (outbox *sourceDeliveryOutbox) nextCreationStreamFrameForCapabilities(tracked, reorder bool) (raw []byte, receiptOnly bool, err error) {
 	outbox.mu.Lock()
 	defer outbox.mu.Unlock()
 	journal, ok := outbox.creationStreamLocked()
@@ -276,7 +304,24 @@ func (outbox *sourceDeliveryOutbox) nextCreationStreamFrameForConsumer(tracked b
 		return nil, false, errSourceProductLifecycleScope
 	}
 	stream := journal.state.Stream
+	stock := journal.state.StockReorder
+	if stock != nil && stock.Pending != nil {
+		if !reorder {
+			return nil, false, nil
+		}
+		ack, _, exact := stock.Pending.receipt()
+		if !exact || ack.Cursor != stream.Acked+1 || stream.OfferedFrameSHA != ack.FrameSHA {
+			return nil, false, errSourceStockReorder
+		}
+		raw, err := json.Marshal(sourceCreationStreamStatus{sourceCreationStreamSchema, "receipt_required", ack.Cursor,
+			ack.EventID, ack.EventSHA, ack.FrameSHA})
+		return raw, true, err
+	}
 	if stream.Acked == stream.Tail {
+		if reorder && journal.lifecycle.stream.trackStockReorder && stock != nil && len(stock.Queued) != 0 {
+			raw, err := journal.offerStockReorder()
+			return raw, false, err
+		}
 		return nil, false, nil
 	}
 	if pending := journal.state.TrackedPending; pending != nil && pending.Cursor == stream.Acked+1 {
@@ -340,6 +385,14 @@ func (outbox *sourceDeliveryOutbox) resumeCreationStreamFrame(proof sourceCreati
 	if proof.Type != "resume" || proof.AdmissionState != "absent" || stream.OfferedFrameSHA == "" || proof.Cursor != stream.Acked+1 {
 		return nil, errSourceCreationStreamAck
 	}
+	if stock := journal.state.StockReorder; stock != nil && stock.Pending != nil && stock.Pending.Cursor == proof.Cursor {
+		ack, _, exact := stock.Pending.receipt()
+		ack.Type, ack.AdmissionState = "resume", "absent"
+		if !exact || proof != ack || stream.OfferedFrameSHA != ack.FrameSHA {
+			return nil, errSourceCreationStreamAck
+		}
+		return bytes.Clone(stock.Pending.Frame), nil
+	}
 	if pending := journal.state.TrackedPending; pending != nil && pending.Cursor == proof.Cursor {
 		ack := pending.ack()
 		ack.Type, ack.AdmissionState = "resume", "absent"
@@ -360,6 +413,10 @@ func (outbox *sourceDeliveryOutbox) resumeCreationStreamFrame(proof sourceCreati
 }
 
 func (outbox *sourceDeliveryOutbox) acknowledgeCreationStream(ack sourceCreationStreamAck) error {
+	return outbox.acknowledgeCreationStreamForCapabilities(ack, false)
+}
+
+func (outbox *sourceDeliveryOutbox) acknowledgeCreationStreamForCapabilities(ack sourceCreationStreamAck, reorder bool) error {
 	outbox.mu.Lock()
 	defer outbox.mu.Unlock()
 	journal, ok := outbox.creationStreamLocked()
@@ -371,7 +428,20 @@ func (outbox *sourceDeliveryOutbox) acknowledgeCreationStream(ack sourceCreation
 		return errSourceCreationStreamAck
 	}
 	candidate := journal.state
-	if pending := candidate.TrackedPending; pending != nil && pending.Cursor == ack.Cursor {
+	stockAcked := false
+	if stock := candidate.StockReorder; stock != nil && stock.Pending != nil && stock.Pending.Cursor == ack.Cursor {
+		expected, _, exact := stock.Pending.receipt()
+		if !exact || expected != ack || stream.OfferedFrameSHA != ack.FrameSHA {
+			return errSourceCreationStreamAck
+		}
+		next := *stock
+		next.Queued = maps.Clone(next.Queued)
+		delete(next.Queued, ack.EventID)
+		next.AckCount++
+		next.LastAck, next.Pending = &ack, nil
+		candidate.StockReorder = &next
+		stockAcked = true
+	} else if pending := candidate.TrackedPending; pending != nil && pending.Cursor == ack.Cursor {
 		if ack != pending.ack() || stream.OfferedFrameSHA != ack.FrameSHA {
 			return errSourceCreationStreamAck
 		}
@@ -385,7 +455,12 @@ func (outbox *sourceDeliveryOutbox) acknowledgeCreationStream(ack sourceCreation
 	updated := *stream
 	updated.Acked, updated.OfferedFrameSHA, updated.LastReceipt = ack.Cursor, "", &ack
 	candidate.Stream = &updated
-	if journal.lifecycle.stream.trackUpdates {
+	// If a negotiated reorder episode is ready, let it claim the next
+	// unassigned cursor before generating further deferred revisions. After
+	// a reorder ACK, give the existing tracked-update lane its turn.
+	stockReady := reorder && !stockAcked && journal.lifecycle.stream.trackStockReorder &&
+		candidate.StockReorder != nil && len(candidate.StockReorder.Queued) != 0 && updated.Acked == updated.Tail
+	if journal.lifecycle.stream.trackUpdates && !stockReady {
 		var err error
 		candidate, err = reserveNextObservedTrackedRevision(candidate)
 		if err != nil {

@@ -15,6 +15,7 @@ const (
 	creationStreamPingInterval = 20 * time.Second
 	creationStreamReadTimeout  = 45 * time.Second
 	trackedUpdatesHeader       = "X-Patris-Track-Updates"
+	trackedStockReorderHeader  = "X-Patris-Track-Reorder"
 )
 
 type sourceCreationStreamSubscription struct {
@@ -99,6 +100,8 @@ func (s *Server) handleCreationStreamWebSocket(w http.ResponseWriter, r *http.Re
 	outbox.streamConnected = true
 	values := r.Header.Values(trackedUpdatesHeader)
 	tracked := len(values) == 1 && values[0] == "1"
+	values = r.Header.Values(trackedStockReorderHeader)
+	reorder := len(values) == 1 && values[0] == "1"
 	hello := sourceCreationStreamHello{
 		sourceCreationStreamSubscription: sourceCreationStreamSubscription{
 			Schema: sourceCreationStreamSchema, Type: "hello", ConsumerID: journal.state.Stream.ConsumerID,
@@ -128,10 +131,10 @@ func (s *Server) handleCreationStreamWebSocket(w http.ResponseWriter, r *http.Re
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	serveCreationStreamSocket(ctx, s.backgroundCtx, conn, outbox, hello, tracked)
+	serveCreationStreamSocket(ctx, s.backgroundCtx, conn, outbox, hello, tracked, reorder)
 }
 
-func serveCreationStreamSocket(ctx, shutdown context.Context, conn *websocket.Conn, outbox *sourceDeliveryOutbox, hello sourceCreationStreamHello, tracked bool) {
+func serveCreationStreamSocket(ctx, shutdown context.Context, conn *websocket.Conn, outbox *sourceDeliveryOutbox, hello sourceCreationStreamHello, tracked, reorder bool) {
 	closeWith := func(code int, message string) {
 		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, message), time.Now().Add(creationStreamWriteTimeout))
 	}
@@ -200,7 +203,7 @@ func serveCreationStreamSocket(ctx, shutdown context.Context, conn *websocket.Co
 				return
 			default:
 			}
-			raw, recovery, err := outbox.nextCreationStreamFrameForConsumer(tracked)
+			raw, recovery, err := outbox.nextCreationStreamFrameForCapabilities(tracked, reorder)
 			if err != nil {
 				closeWith(websocket.CloseInternalServerErr, "lifecycle persistence unavailable")
 				return
@@ -238,7 +241,7 @@ func serveCreationStreamSocket(ctx, shutdown context.Context, conn *websocket.Co
 				receiptOnly = false
 				continue
 			}
-			if !waiting || outbox.acknowledgeCreationStream(ack) != nil {
+			if !waiting || outbox.acknowledgeCreationStreamForCapabilities(ack, reorder) != nil {
 				closeWith(websocket.ClosePolicyViolation, "exact committed lifecycle receipt required")
 				return
 			}

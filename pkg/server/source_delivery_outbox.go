@@ -84,6 +84,7 @@ type sourceDeliveryOutbox struct {
 	protectedInFlight       bool
 	streamWake              chan struct{}
 	streamConnected         bool
+	stockReorderUnavailable bool
 }
 
 func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox, error) {
@@ -105,7 +106,8 @@ func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox
 			return newSourceDeliveryOutboxWithLifecycle(server, path, binding)
 		}
 		if lifecycleStreamEnabled(cfg.SendUpdates) || lifecycleStreamTelegramRequested(cfg.SendUpdates) ||
-			(cfg.SendUpdates.LifecycleStream != nil && (cfg.SendUpdates.LifecycleStream.TrackWooEvidence || cfg.SendUpdates.LifecycleStream.StageTrackedWoo)) {
+			(cfg.SendUpdates.LifecycleStream != nil && (cfg.SendUpdates.LifecycleStream.TrackWooEvidence || cfg.SendUpdates.LifecycleStream.StageTrackedWoo ||
+				cfg.SendUpdates.LifecycleStream.TrackStockReorder)) {
 			return nil, errSourceProductLifecycleScope
 		}
 	}
@@ -875,6 +877,20 @@ func (outbox *sourceDeliveryOutbox) status() map[string]interface{} {
 			phase = j.state.TrackedWooOffer.Phase
 		}
 		result["tracked_woo_custody"] = map[string]interface{}{"enabled": true, "reservation_phase": phase}
+	}
+	if j := outbox.productCreations; j != nil && j.lifecycle != nil && j.lifecycle.stream != nil && j.lifecycle.stream.trackStockReorder {
+		var observed, below, queued int
+		offered := false
+		if stock := j.state.StockReorder; stock != nil {
+			observed, queued, offered = len(stock.Observed), len(stock.Queued), stock.Pending != nil
+			for _, raw := range stock.Observed {
+				if pair, ok := stockReorderPair(raw); ok && pair.Stock < pair.Point {
+					below++
+				}
+			}
+		}
+		result["stock_reorder"] = map[string]any{"enabled": true, "observed_count": observed,
+			"below_count": below, "queued_count": queued, "offered": offered, "observer_unavailable": outbox.stockReorderUnavailable}
 	}
 	if journal := outbox.productCreations; journal != nil {
 		result["product_creation_capture"] = map[string]any{

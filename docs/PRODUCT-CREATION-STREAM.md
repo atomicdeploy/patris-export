@@ -108,6 +108,53 @@ reconnect and ACK shapes are unchanged. The source outbox health projection
 reports whether the tracked observer is enabled and its floor/deferred
 counts, never the product data itself.
 
+### Optional stock-below-reorder events
+
+`send_updates.lifecycle_stream.track_stock_reorder` is default-off.
+The existing enrolled Patris filesystem observer compares only exact
+numeric raw `ALLANBAR` and `Sefaresh`, confirmed against the same eligible
+Patris input row. Missing, invalid, duplicate, excluded/quarantined or
+structural rows do not supply a comparison. The first valid observation
+and known startup or overflow samples seed a quiet floor. Afterward,
+only an observed `previous.total_stock >= previous.minimum_stock` to
+`current.total_stock < current.minimum_stock` emits an episode, including
+a change solely to the reorder point. Equality is outside the state.
+A still-low row is not a new event; an observed exit and re-entry makes
+another event. A gap does not become an inferred exit or crossing.
+
+The observer persists the transition in the existing protected V4 journal
+before waiting for remote catalog pricing or Woo. It uses no polling
+sender, other receiver, recipient, or notification token. The existing
+authenticated subscriber must explicitly send one
+`X-Patris-Track-Reorder: 1` on its normal WebSocket upgrade to receive
+the additional frame. An unsupported subscriber assigns no reorder
+cursor. A reserved cursor must always be reconciled by the same
+qualified subscriber; it cannot be skipped by downgrading the receiver.
+
+The stream envelope remains `patris.product-creation-stream.v1`;
+the exact keys of the new frame are `schema,type,cursor,original`,
+with `type: stock_below_reorder` and the existing decimal-string cursor.
+The exact `original` envelope still uses
+`digitalogic.lifecycle.admission.v1` with `event_id,event_sha256,event_base64`.
+Decode the bounded raw body as `patris.stock-below-reorder.v1`: source ID,
+dataset, exact Code, optional plain product name, UTC observation time,
+capture snapshot/source revision, canonical record hash and two exact
+numeric pairs. The event ID is bare SHA-256 of
+`"patris.stock-below-reorder.v1" + NUL + exact decoded body bytes`; the
+event SHA-256 hashes only those raw bytes. Do not recode to compute either.
+The existing `receipt_required` / exact native absence / `resume` /
+durable `ack` protocol is unchanged, and the ACK confers custody only.
+The receiver must separately deduplicate its approved Telegram and OSD
+effects and retain their actual receipts. An unknown send is not replay
+authority. Grafana should monitor current qualified state separately from
+edge alerts; an already-low item on the first observation is not an alert.
+
+The unassigned backlog is bounded to 4,096 episodes. An observer failure
+is exposed in the aggregate health output and never overrides a protected
+catalog or existing creation/update send. Recovery must preserve existing
+episode bytes and pending receipts; do not reset or use an old binary on
+a journal that already contains this capability's data.
+
 ### Optional evidence for a later applied Woo revision
 
 `send_updates.lifecycle_stream.track_woo_evidence` defaults to false. It
