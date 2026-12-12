@@ -25,6 +25,7 @@ var errPricingCommandsUnavailable = &pricingtransport.Error{Code: "command_trans
 
 type pricingCommandConnection interface {
 	Catalog(context.Context) (json.RawMessage, error)
+	PrepareReceive(context.Context) error
 	Receive(context.Context, []byte) (json.RawMessage, error)
 	Close() error
 }
@@ -94,6 +95,13 @@ func commandEndpoints(cfg appconfig.Config) (*url.URL, error) {
 }
 
 func (s *Server) pricingCommandClient(cfg appconfig.Config) (pricingCommandConnection, error) {
+	return s.pricingCommandClientPolicy(cfg, true)
+}
+
+// Protected witness/catalog writes use a new connection, never an old
+// catalog socket that may have died between filesystem observations. This
+// selects a connection before sending anything; it is not a write retry.
+func (s *Server) pricingCommandClientPolicy(cfg appconfig.Config, reuse bool) (pricingCommandConnection, error) {
 	if _, err := commandEndpoints(cfg); err != nil {
 		return nil, err
 	}
@@ -114,10 +122,10 @@ func (s *Server) pricingCommandClient(cfg appconfig.Config) (pricingCommandConne
 	if state.closed {
 		return nil, errPricingCommandsUnavailable
 	}
-	if state.client != nil && state.key == key {
+	if reuse && state.client != nil && state.key == key {
 		return state.client, nil
 	}
-	if state.client != nil {
+	if reuse && state.client != nil {
 		_ = state.client.Close()
 		state.client = nil
 		state.key = ""
@@ -136,7 +144,9 @@ func (s *Server) pricingCommandClient(cfg appconfig.Config) (pricingCommandConne
 	if err != nil {
 		return nil, errPricingCommandsUnavailable
 	}
-	state.client, state.key = client, key
+	if reuse {
+		state.client, state.key = client, key
+	}
 	return client, nil
 }
 

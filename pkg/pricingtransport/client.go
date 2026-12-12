@@ -105,6 +105,24 @@ func (c *Client) Receive(ctx context.Context, envelope []byte) (json.RawMessage,
 	}{string(envelope)}, true)
 }
 
+// PrepareReceive opens the authenticated transport before the caller reserves
+// a possible catalog mutation. It sends no pricing command or envelope.
+func (c *Client) PrepareReceive(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	defer cancel()
+	select {
+	case c.gate <- struct{}{}:
+	case <-ctx.Done():
+		return &Error{Code: "request_cancelled"}
+	}
+	defer func() { <-c.gate }()
+	if ctx.Err() != nil {
+		return &Error{Code: "request_cancelled"}
+	}
+	_, err := c.connection(ctx)
+	return err
+}
+
 func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -146,6 +164,9 @@ func (c *Client) connection(ctx context.Context) (*websocket.Conn, error) {
 		_ = response.Body.Close()
 	}
 	if err != nil {
+		if response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden) {
+			return nil, &Error{Code: "upgrade_auth_rejected"}
+		}
 		return nil, &Error{Code: "connection_failed"}
 	}
 	if conn.Subprotocol() != Subprotocol {
