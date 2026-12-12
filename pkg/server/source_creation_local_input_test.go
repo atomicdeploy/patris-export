@@ -246,7 +246,13 @@ func TestTrackedProductWatcherProspectiveUpdatesUseExistingSocketDuringPricingOu
 	if err != nil || legacy != nil || o.productCreations.state.Stream.OfferedFrameSHA != "" {
 		t.Fatal("legacy consumer was permitted to offer an edit")
 	}
-	observe("first deferred title", 2, true)
+	s.dataSource = &canonicalProjectionTestSource{path: "kala.db", rows: row("first deferred title", 2)}
+	if err := s.dispatchInitialUpdateWithTracking(t.Context(), true, nextObservation()); err == nil {
+		t.Fatal("strict full catch-up unexpectedly bypassed the failed price owner")
+	}
+	if q := o.productCreations.state.Seen[lifecycleFixtureCode].TrackedQueued; q == nil || !strings.Contains(q.FactsJSON, "first deferred title") {
+		t.Fatal("genuine file change was lost while the ordinary full catch-up was pending")
+	}
 	observe("last deferred title", 2, true)
 	o = open()
 	listener := httptest.NewServer(http.HandlerFunc(s.handleWebSocket))

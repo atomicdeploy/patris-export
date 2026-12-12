@@ -2740,21 +2740,29 @@ func (s *Server) freshCanonicalRecordResultContext(ctx context.Context) (recordp
 }
 
 func (s *Server) dispatchInitialUpdate(ctx context.Context, observedAt ...time.Time) error {
+	return s.dispatchInitialUpdateWithTracking(ctx, false, observedAt...)
+}
+
+func (s *Server) dispatchInitialUpdateWithTracking(ctx context.Context, realFileChange bool, observedAt ...time.Time) error {
 	preparedAt := time.Now().UTC()
 	cfg := s.Config().SendUpdates
 	if !cfg.Enabled {
 		return nil
 	}
-	return s.dispatchSourceSnapshot(ctx, preparedAt, "source_prepare", observedAt...)
+	return s.dispatchSourceSnapshotWithTracking(ctx, preparedAt, "source_prepare", realFileChange, observedAt...)
 }
 
 func (s *Server) dispatchSourceSnapshot(ctx context.Context, preparedAt time.Time, failureStage string, observedAt ...time.Time) error {
+	return s.dispatchSourceSnapshotWithTracking(ctx, preparedAt, failureStage, false, observedAt...)
+}
+
+func (s *Server) dispatchSourceSnapshotWithTracking(ctx context.Context, preparedAt time.Time, failureStage string, realFileChange bool, observedAt ...time.Time) error {
 	observed := sourceObservationTime(preparedAt, observedAt)
 	captureObserved := time.Time{}
 	if len(observedAt) != 0 && !observedAt[0].IsZero() {
 		captureObserved = observed
 	}
-	viewerResult, err := s.recordResultWithObservation(ctx, s.recordOptions(), captureObserved, false)
+	viewerResult, err := s.recordResultWithObservation(ctx, s.recordOptions(), captureObserved, realFileChange)
 	if err != nil {
 		s.recordPreDispatchFailure("initial", failureStage, preparedAt, err)
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -3741,6 +3749,9 @@ func (s *Server) handleSourceWatchEvent(event watcher.Event) error {
 		// validated the transition and armed the mandatory full catch-up.
 		return errRuntimeConfigAwaitingApply
 	}
+	// Catalog catch-up chooses a full carrier. It must not relabel a
+	// genuine subsequent Watch event as historical for the local edit lane.
+	realFileChange := event.Reason == watcher.EventChange
 	if catchUpPending {
 		event.Reason = watcher.EventStartup
 	}
@@ -3754,7 +3765,7 @@ func (s *Server) handleSourceWatchEvent(event watcher.Event) error {
 	switch event.Reason {
 	case watcher.EventStartup:
 		log.Printf("🔄 Startup catalog catch-up: %s", filepath.Base(event.Path))
-		err = s.dispatchInitialUpdate(bounded, event.ObservedAt)
+		err = s.dispatchInitialUpdateWithTracking(bounded, realFileChange, event.ObservedAt)
 	case watcher.EventOverflow:
 		log.Printf("⚠️  Watch overflow recovery snapshot: %s", filepath.Base(event.Path))
 		if !cfg.SendUpdates.Enabled {
