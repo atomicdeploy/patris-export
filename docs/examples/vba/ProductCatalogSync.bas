@@ -3448,6 +3448,13 @@ Private Sub HandlePricingSseEvent(ByVal eventValue As Object)
                     mRefreshAfterSiteConfirmation = True
                     QueueSiteConfirmationDiscovery
                 End If
+            ElseIf verified And Not currentSnapshotConfirmation And _
+                   IsSHA256RevisionText(eventStateRevision) Then
+                ' A reconnect may initially report a changed composite on
+                ' this event even when the website pricing inputs are equal.
+                If PricingEventRevisionChanged("catalog_changed", _
+                    eventStateRevision, vbNullString) Then _
+                    MarkSseRefreshRequired True, eventStateRevision
             End If
 
         Case "pricing_state_invalidated"
@@ -4060,6 +4067,32 @@ Public Function ValidatePricingEventAutoPullForValidation() As Boolean
        mSseLastEventID <> "115" Or _
        CStr(settings.Range("G56").Value2) <> thirdStateRevision Or _
        CStr(settings.Range("G14").Value2) <> currentPricingRevision Then _
+        GoTo ValidationFailed
+
+    mPricingEventValidationDiagnostic = "composite-with-unchanged-pricing"
+    mPricingEventValidationConfirmationQueued = False
+    Set eventValue = PricingEventFixtureForValidation( _
+        116, "pricing_state_changed", fourthStateRevision, _
+        currentPricingRevision, True, False)
+    HandlePricingSseEvent eventValue
+    If mPricingEventValidationRefreshScheduled Then GoTo ValidationFailed
+    Set eventValue = PricingEventFixtureForValidation( _
+        117, "pricing_state_changed", fourthStateRevision, _
+        currentPricingRevision)
+    HandlePricingSseEvent eventValue
+    If Not mPricingEventValidationRefreshScheduled Or _
+       mPricingEventValidationConfirmationQueued Or _
+       mSseRefreshRevision <> fourthStateRevision Or _
+       mPricingEventValidationRefreshCount <> 5 Then _
+        GoTo ValidationFailed
+    RunEventDrivenRefresh
+    settings.Range("G56").Value2 = fourthStateRevision
+    Set eventValue = PricingEventFixtureForValidation( _
+        118, "pricing_state_changed", fourthStateRevision, _
+        currentPricingRevision)
+    HandlePricingSseEvent eventValue
+    If mPricingEventValidationRefreshScheduled Or _
+       mPricingEventValidationAppliedCount <> 5 Then _
         GoTo ValidationFailed
 
     ValidatePricingEventAutoPullForValidation = True
