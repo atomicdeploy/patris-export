@@ -34,10 +34,11 @@ var (
 // sourceProductCreations is owned by sourceDeliveryOutbox.mu. Its file is
 // separate so older binaries can still open the existing catalog outbox.
 type sourceProductCreations struct {
-	path      string
-	state     sourceProductCreationsState
-	captured  int
-	lifecycle *sourceLifecycleBinding
+	path                 string
+	state                sourceProductCreationsState
+	captured             int
+	lifecycle            *sourceLifecycleBinding
+	stockReorderObserved bool // an observed local floor in this process, not proof about downtime
 }
 
 type sourceProductCreationsState struct {
@@ -55,6 +56,7 @@ type sourceProductCreationsState struct {
 	Stream          *sourceCreationStreamState          `json:"lifecycle_stream,omitempty"`
 	TrackedPending  *sourceTrackedProductPending        `json:"tracked_pending,omitempty"`
 	TrackedWooOffer *sourceTrackedWooOffer              `json:"tracked_woo_offer,omitempty"`
+	StockReorder    *sourceStockReorderState            `json:"stock_reorder,omitempty"`
 	// First native-proof input from which the local-only Patris projection
 	// was qualified. This is not a new receiver receipt or a Woo marker.
 	LocalPatrisInput *sourceDeliveryContractIdentity `json:"local_patris_input,omitempty"`
