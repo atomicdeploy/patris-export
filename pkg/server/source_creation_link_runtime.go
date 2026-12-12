@@ -130,10 +130,11 @@ func (rt *protectedCreationLinkRuntime) write(ctx context.Context, cfg appconfig
 		}
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		client, err := rt.server.pricingCommandClient(cfg)
+		client, err := rt.server.pricingCommandClientPolicy(cfg, false)
 		if err != nil {
 			return nil, 0, errSourceDeliveryReceiptProbe
 		}
+		defer client.Close()
 		data, err := client.Receive(ctx, raw)
 		if err != nil {
 			// The actual command client only exposes its closed remote code,

@@ -427,3 +427,52 @@ func TestSourceCreationWitnessFailureNeverUsesGenericResponseText(t *testing.T) 
 		t.Fatalf("expected bounded authoritative code: %q", got)
 	}
 }
+
+type protectedFreshFixtureSocket struct{ catalogRead, send, close int }
+
+func (s *protectedFreshFixtureSocket) Catalog(context.Context) (json.RawMessage, error) {
+	s.catalogRead++
+	return json.RawMessage(`{}`), nil
+}
+func (s *protectedFreshFixtureSocket) Close() error { s.close++; return nil }
+func (s *protectedFreshFixtureSocket) Receive(_ context.Context, b []byte) (json.RawMessage, error) {
+	s.send++
+	if s.catalogRead > 0 {
+		return nil, &pricingtransport.Error{Code: "response_failed", OutcomeUnknown: true}
+	}
+	return json.RawMessage(`{}`), nil
+}
+
+func TestProtectedCreationLinkUsesFreshClientWithoutReplacingReadClient(t *testing.T) {
+	s, _, cfg, base, _ := protectedRuntimeFixture(t, "https://owner.invalid")
+	cfg.Canonical.Pricing.Digitalogic.CommandWebSocketURL = "wss://owner.invalid/wordpress-ws"
+	var sockets []*protectedFreshFixtureSocket
+	s.pricingCommands.factory = func(pricingtransport.Config) (pricingCommandConnection, error) {
+		v := &protectedFreshFixtureSocket{}
+		sockets = append(sockets, v)
+		return v, nil
+	}
+	read, err := s.pricingCommandClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = read.Catalog(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := newProtectedCreationLinkRuntime(s, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(base)
+	for i := 0; i < 2; i++ {
+		if _, code, err := rt.write(t.Context(), cfg, raw, 1024); err != nil || code != http.StatusOK {
+			t.Fatal("fresh protected write not clean", err)
+		}
+	}
+	if len(sockets) != 3 || sockets[0].send != 0 || sockets[0].close != 0 || sockets[1].send != 1 || sockets[1].close != 1 || sockets[2].send != 1 || sockets[2].close != 1 {
+		t.Fatal("protected writes reused or replaced the read connection, or did not close one-shot clients")
+	}
+	if again, err := s.pricingCommandClient(cfg); err != nil || again != read {
+		t.Fatal("ordinary read session policy was changed")
+	}
+}

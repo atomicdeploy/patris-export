@@ -126,6 +126,58 @@ func TestCancelledWriteClosesConnectionWithoutRetry(t *testing.T) {
 	}
 }
 
+func TestClosedIdleReadSocketDoesNotReachReceiveButFreshSocketDoesOnce(t *testing.T) {
+	var connections, offers atomic.Int32
+	closed := make(chan struct{})
+	client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{Subprotocols: []string{Subprotocol}}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		n := connections.Add(1)
+		if n == 1 {
+			defer func() { _ = conn.Close(); close(closed) }()
+		}
+		var request struct {
+			ID, Command string
+			Data        struct{ JSON string }
+		}
+		if conn.ReadJSON(&request) != nil {
+			return
+		}
+		if request.Command == receiveCommand {
+			offers.Add(1)
+			if request.Data.JSON != `{"event_id":"reserved"}` {
+				t.Error("exact reserved bytes changed")
+			}
+		}
+		_ = conn.WriteJSON(map[string]any{"id": request.ID, "event": "response", "command": request.Command, "success": true, "data": map[string]string{"status": "ok"}})
+	})
+	if _, err := client.Catalog(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("fixture did not close the quiet peer")
+	}
+	_, err := client.Receive(t.Context(), []byte(`{"event_id":"reserved"}`))
+	var safe *Error
+	if !errors.As(err, &safe) || !safe.OutcomeUnknown || offers.Load() != 0 || connections.Load() != 1 {
+		t.Fatalf("cached dead socket did not produce the controlled ambiguity: %v", err)
+	}
+	fresh, err := New(client.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	fresh.dialer.TLSClientConfig = client.dialer.TLSClientConfig.Clone()
+	if _, err := fresh.Receive(t.Context(), []byte(`{"event_id":"reserved"}`)); err != nil || connections.Load() != 2 || offers.Load() != 1 {
+		t.Fatalf("fresh one-shot socket did not carry exactly one protected envelope: %v", err)
+	}
+}
+
 func TestCorrelationMismatchIsAmbiguousAndDiscardsConnection(t *testing.T) {
 	client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		conn, err := (&websocket.Upgrader{Subprotocols: []string{Subprotocol}}).Upgrade(w, r, nil)

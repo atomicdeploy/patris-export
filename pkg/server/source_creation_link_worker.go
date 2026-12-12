@@ -342,7 +342,7 @@ func sourceCreationWitnessFailure(first bool, status int, answer []byte, err err
 
 func closedWitnessFailureCode(code, fallback string) string {
 	if strings.HasPrefix(code, "digitalogic_patris_creation_link_") || strings.HasPrefix(code, "digitalogic_product_sync_") ||
-		strings.HasPrefix(code, "digitalogic_pricing_") {
+		strings.HasPrefix(code, "digitalogic_pricing_") || strings.HasPrefix(code, "digitalogic_source_delivery_") {
 		return safeOutboxFailureCode(code, fallback)
 	}
 	switch code {
