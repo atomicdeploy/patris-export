@@ -53,21 +53,25 @@ type sourceProductCreationsState struct {
 	CatalogAnchors map[string]sourceCreationLinkAnchor `json:"catalog_anchors,omitempty"`
 	NativeHead     *sourceNativeCatalogHead            `json:"native_head,omitempty"`
 	Stream         *sourceCreationStreamState          `json:"lifecycle_stream,omitempty"`
+	TrackedPending *sourceTrackedProductPending        `json:"tracked_pending,omitempty"`
 	// First native-proof input from which the local-only Patris projection
 	// was qualified. This is not a new receiver receipt or a Woo marker.
 	LocalPatrisInput *sourceDeliveryContractIdentity `json:"local_patris_input,omitempty"`
 }
 
 type sourceProductCreation struct {
-	EventID         string                 `json:"event_id"`
-	SourceRevision  string                 `json:"source_revision"`
-	SnapshotEventID string                 `json:"snapshot_event_id"`
-	ObservedAt      time.Time              `json:"source_observed_at"`
-	Delivery        *sourceLifecycleRecord `json:"lifecycle,omitempty"`
-	Witness         *sourceCreationWitness `json:"capture_witness,omitempty"`
-	CatalogAnchor   string                 `json:"catalog_anchor,omitempty"`
-	NativeWitness   *sourceNativeWitness   `json:"native_witness,omitempty"`
-	StreamSequence  uint64                 `json:"stream_sequence,omitempty"`
+	EventID         string                          `json:"event_id"`
+	SourceRevision  string                          `json:"source_revision"`
+	SnapshotEventID string                          `json:"snapshot_event_id"`
+	ObservedAt      time.Time                       `json:"source_observed_at"`
+	Delivery        *sourceLifecycleRecord          `json:"lifecycle,omitempty"`
+	Witness         *sourceCreationWitness          `json:"capture_witness,omitempty"`
+	CatalogAnchor   string                          `json:"catalog_anchor,omitempty"`
+	NativeWitness   *sourceNativeWitness            `json:"native_witness,omitempty"`
+	StreamSequence  uint64                          `json:"stream_sequence,omitempty"`
+	TrackedHead     *sourceTrackedProductStoredHead `json:"tracked_head,omitempty"`
+	TrackedObserved *sourceTrackedObservation       `json:"tracked_observed,omitempty"`
+	TrackedQueued   *sourceTrackedObservation       `json:"tracked_queued,omitempty"`
 }
 
 // Store only the parts not already retained on the creation record itself.
