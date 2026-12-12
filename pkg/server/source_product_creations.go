@@ -72,6 +72,7 @@ type sourceProductCreation struct {
 	TrackedHead     *sourceTrackedProductStoredHead `json:"tracked_head,omitempty"`
 	TrackedObserved *sourceTrackedObservation       `json:"tracked_observed,omitempty"`
 	TrackedQueued   *sourceTrackedObservation       `json:"tracked_queued,omitempty"`
+	TrackedCatalog  *sourceTrackedCatalogBinding    `json:"tracked_catalog,omitempty"`
 }
 
 // Store only the parts not already retained on the creation record itself.

@@ -15,10 +15,11 @@ import (
 const sourceCreationStreamSchema = "patris.product-creation-stream.v1"
 
 type sourceCreationStreamConfig struct {
-	consumerID     string
-	tokenEnv       string
-	notifyTelegram bool
-	trackUpdates   bool
+	consumerID       string
+	tokenEnv         string
+	notifyTelegram   bool
+	trackUpdates     bool
+	trackWooEvidence bool
 }
 
 func lifecycleStreamEnabled(cfg updateout.Config) bool {
@@ -46,21 +47,23 @@ func sameCreationStreamConfig(left, right *updateout.LifecycleStreamConfig) bool
 func protectedCreationStreamConfig(cfg appconfig.Config) (*sourceCreationStreamConfig, error) {
 	delivery := updateout.Normalize(cfg.SendUpdates)
 	if !lifecycleStreamEnabled(delivery) {
-		if lifecycleStreamTelegramRequested(delivery) || (delivery.LifecycleStream != nil && delivery.LifecycleStream.TrackUpdates) {
+		if lifecycleStreamTelegramRequested(delivery) || (delivery.LifecycleStream != nil && (delivery.LifecycleStream.TrackUpdates || delivery.LifecycleStream.TrackWooEvidence)) {
 			return nil, errSourceProductLifecycleScope
 		}
 		return nil, nil
 	}
 	stream := delivery.LifecycleStream
-	if !creationLinkEnabled(delivery) || (stream.TrackUpdates && !stream.NotifyTelegram) || !validLifecycleText(stream.ConsumerID) || !portableEnvironmentReference(stream.TokenEnv) ||
+	if !creationLinkEnabled(delivery) || (stream.TrackUpdates && !stream.NotifyTelegram) ||
+		(stream.TrackWooEvidence && !stream.TrackUpdates) || !validLifecycleText(stream.ConsumerID) || !portableEnvironmentReference(stream.TokenEnv) ||
 		strings.EqualFold(stream.TokenEnv, delivery.ProductSyncSecretEnv) ||
 		strings.EqualFold(stream.TokenEnv, cfg.Canonical.Pricing.Digitalogic.BearerTokenEnv) {
 		return nil, errSourceProductLifecycleScope
 	}
-	config := &sourceCreationStreamConfig{consumerID: stream.ConsumerID, tokenEnv: stream.TokenEnv, notifyTelegram: stream.NotifyTelegram, trackUpdates: stream.TrackUpdates}
+	config := &sourceCreationStreamConfig{consumerID: stream.ConsumerID, tokenEnv: stream.TokenEnv, notifyTelegram: stream.NotifyTelegram,
+		trackUpdates: stream.TrackUpdates, trackWooEvidence: stream.TrackWooEvidence}
 	source, owner, ok := protectedCreationLinkCredentials(cfg)
 	token := config.token()
-	if !ok || token == "" || secureTokenEqual(token, source) || secureTokenEqual(token, owner) {
+	if !ok || (config.trackWooEvidence && len(source) < 32) || token == "" || secureTokenEqual(token, source) || secureTokenEqual(token, owner) {
 		return nil, errSourceProductLifecycleScope
 	}
 	return config, nil
@@ -120,7 +123,8 @@ func validSourceCreationStream(state sourceProductCreationsState) bool {
 			return false
 		}
 		for _, record := range state.Seen {
-			if record != nil && (record.StreamSequence != 0 || record.TrackedHead != nil || record.TrackedObserved != nil || record.TrackedQueued != nil) {
+			if record != nil && (record.StreamSequence != 0 || record.TrackedHead != nil || record.TrackedObserved != nil ||
+				record.TrackedQueued != nil || record.TrackedCatalog != nil) {
 				return false
 			}
 		}
@@ -143,6 +147,9 @@ func validSourceCreationStream(state sourceProductCreationsState) bool {
 		}
 		ordinals[record.StreamSequence] = true
 		count++
+		if record.TrackedCatalog != nil && (!stream.TelegramGranted || !record.TrackedCatalog.valid()) {
+			return false
+		}
 		if (record.TrackedObserved != nil || record.TrackedQueued != nil) && (!stream.TelegramGranted ||
 			(record.TrackedObserved != nil && !record.TrackedObserved.valid()) ||
 			(record.TrackedQueued != nil && (record.TrackedObserved == nil || !record.TrackedQueued.valid() || trackedObservationAfter(record.TrackedQueued, record.TrackedObserved)))) {
@@ -162,7 +169,7 @@ func validSourceCreationStream(state sourceProductCreationsState) bool {
 				head.Revision > ^uint64(0)-count || e1 != nil || e2 != nil || !at.After(first) ||
 				!validDiscoveryDigest(head.SourceRevision) || !validDiscoveryDigest(head.RecordHash) || !validDiscoveryDigest(head.FactsSHA) ||
 				!validDiscoveryDigest("sha256:"+head.EventID) || !validDiscoveryDigest("sha256:"+head.EventSHA) ||
-				!validDiscoveryDigest("sha256:"+head.FrameSHA) || head.EventID == record.EventID {
+				!validDiscoveryDigest("sha256:"+head.FrameSHA) || (head.CaptureSnapshotID != "" && !validDiscoveryDigest(head.CaptureSnapshotID)) || head.EventID == record.EventID {
 				return false
 			}
 			ordinals[head.Cursor] = true
@@ -360,7 +367,7 @@ func (outbox *sourceDeliveryOutbox) acknowledgeCreationStream(ack sourceCreation
 		if ack != pending.ack() || stream.OfferedFrameSHA != ack.FrameSHA {
 			return errSourceCreationStreamAck
 		}
-		candidate = candidate.withTrackedProductAck(ack)
+		candidate = candidate.withTrackedProductAck(ack, journal.lifecycle.stream.trackWooEvidence)
 	} else {
 		_, record := candidate.streamRecord(ack.Cursor)
 		if !ack.matches(record, stream.OfferedFrameSHA) {
