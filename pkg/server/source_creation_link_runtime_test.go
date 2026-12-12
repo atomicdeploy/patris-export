@@ -325,12 +325,18 @@ func TestProtectedCreationLinkRestUnknownOnlyReadsAcrossRestart(t *testing.T) {
 	if pending, _ := o.processOnce(); !pending || counts() != [4]int{1, 0, 0, 0} {
 		t.Fatal("first write was not restricted to witness custody")
 	}
+	if got := o.state.Active.FailureCode; got != "witness_offer_http_503" {
+		t.Fatalf("initial rejection did not survive as a bounded diagnostic: %q", got)
+	}
 	mu.Lock()
 	anchor = o.productCreations.state.CatalogAnchors[packet.CatalogInputBodySHA256]
 	mu.Unlock()
 	o = open()
 	for i := 0; i < 3; i++ {
 		o.processOnce() // witness missing, then committed, then one catalog write
+		if i == 0 && o.state.Active.FailureCode != "witness_offer_http_503" {
+			t.Fatal("generic absence status replaced the retained initial rejection")
+		}
 		clock = clock.Add(sourceDeliveryRetryMaximum)
 	}
 	if counts() != [4]int{1, 1, 2, 0} || !o.state.Active.OutcomeUnknown {
@@ -370,6 +376,8 @@ type protectedFixtureSocket struct{ received string }
 
 func (*protectedFixtureSocket) Catalog(context.Context) (json.RawMessage, error) { return nil, nil }
 func (*protectedFixtureSocket) Close() error                                     { return nil }
+func (*protectedFixtureSocket) PrepareReceive(context.Context) error             { return nil }
+
 func (s *protectedFixtureSocket) Receive(_ context.Context, raw []byte) (json.RawMessage, error) {
 	s.received = string(raw)
 	return nil, &pricingtransport.Error{Code: "response_failed", OutcomeUnknown: true}
@@ -401,10 +409,177 @@ func TestProtectedCreationLinkCommandUnknownNeverFallsBackToWrite(t *testing.T) 
 	rt.client = receiver.Client()
 	raw, _ := json.MarshalIndent(baseline, "", "  ")
 	raw = append(raw, '\n')
-	if _, _, err := rt.write(context.Background(), cfg, raw, 1024); err == nil || socket.received != string(raw) || requests.Load() != 0 {
+	if _, _, err := rt.write(context.Background(), cfg, raw, 1024); err == nil || socket.received != string(raw) || requests.Load() != 0 ||
+		sourceCreationWitnessFailure(true, 0, nil, err) != "witness_offer_response_failed" {
 		t.Fatal("unconfirmed command changed raw bytes or fell back to an HTTP write")
 	}
 	if _, status, err := rt.status(context.Background(), cfg, raw, 1024); err != nil || status != http.StatusNotFound || requests.Load() != 1 {
 		t.Fatal("status did not stay on the original authenticated read path")
+	}
+}
+
+func TestSourceCreationWitnessFailureNeverUsesGenericResponseText(t *testing.T) {
+	for _, answer := range []string{`{"code":"private_label_should_not_escape","message":"private text"}`, `{"code":"digitalogic_patris_creation_link_bad raw text","message":"private"}`} {
+		if got := sourceCreationWitnessFailure(false, 503, []byte(answer), nil); got != "witness_probe_http_503" {
+			t.Fatalf("uncertified response data changed the diagnostic: %q", got)
+		}
+	}
+	got := sourceCreationWitnessFailure(true, 503, []byte(`{"code":"digitalogic_patris_creation_link_floor_conflict","message":"private"}`), nil)
+	if got != "witness_offer_digitalogic_patris_creation_link_floor_conflict" {
+		t.Fatalf("expected bounded authoritative code: %q", got)
+	}
+}
+
+type protectedFreshFixtureSocket struct {
+	catalogRead, send, close int
+	preflightError           error
+	receiveError             error
+}
+
+func (s *protectedFreshFixtureSocket) Catalog(context.Context) (json.RawMessage, error) {
+	s.catalogRead++
+	return json.RawMessage(`{}`), nil
+}
+func (s *protectedFreshFixtureSocket) Close() error                         { s.close++; return nil }
+func (s *protectedFreshFixtureSocket) PrepareReceive(context.Context) error { return s.preflightError }
+
+func (s *protectedFreshFixtureSocket) Receive(_ context.Context, b []byte) (json.RawMessage, error) {
+	s.send++
+	if s.receiveError != nil {
+		return nil, s.receiveError
+	}
+	if s.catalogRead > 0 {
+		return nil, &pricingtransport.Error{Code: "response_failed", OutcomeUnknown: true}
+	}
+	return json.RawMessage(`{}`), nil
+}
+
+func TestProtectedCreationLinkConnectionFailureBeforeWitnessReservation(t *testing.T) {
+	var readCount atomic.Int32
+	receiver := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/receipt") {
+			t.Error("unsafe fallback to HTTP write")
+		}
+		n := readCount.Add(1)
+		if n == 2 {
+			var packet sourceCreationWitnessStatus
+			if json.NewDecoder(r.Body).Decode(&packet) != nil || packet.Witness.EventID != lifecycleFixtureID {
+				t.Error("protected status lost its original event")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{
+				"schema": sourceCreationWitnessReceiptSchema, "namespace": protectedFixtureNamespace, "state": "committed",
+				"event_id": packet.Witness.EventID, "event_sha256": packet.Witness.EventSHA256,
+				"catalog_input_body_sha256": packet.Witness.CatalogInputBodySHA256, "witness_sha256": packet.Witness.WitnessSHA256,
+			}})
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer receiver.Close()
+	s, path, cfg, baseline, now := protectedRuntimeFixture(t, receiver.URL)
+	cfg.Canonical.Pricing.Digitalogic.CommandWebSocketURL = "wss" + strings.TrimPrefix(receiver.URL, "https") + "/wordpress-ws"
+	if err := s.config.Replace(cfg); err != nil {
+		t.Fatal(err)
+	}
+	var sockets []*protectedFreshFixtureSocket
+	s.pricingCommands.factory = func(pricingtransport.Config) (pricingCommandConnection, error) {
+		socket := &protectedFreshFixtureSocket{receiveError: &pricingtransport.Error{Code: "response_failed", OutcomeUnknown: true}}
+		if len(sockets) == 0 || len(sockets) == 2 {
+			socket.preflightError = &pricingtransport.Error{Code: "upgrade_auth_rejected"}
+		}
+		sockets = append(sockets, socket)
+		return socket, nil
+	}
+	clock := now.Add(2 * time.Second)
+	open := func() *sourceDeliveryOutbox {
+		t.Helper()
+		o, err := newSourceDeliveryOutbox(s, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o.productCreations.lifecycle.native.client = receiver.Client()
+		o.now = func() time.Time { return clock }
+		return o
+	}
+	o := open()
+	observeCreationStreamFixture(t, o, cfg, baseline, now)
+	at := now.Add(time.Second)
+	observeCreationStreamFixture(t, o, cfg, ackSnapshotAt(t, []canonical.Product{
+		{ProductCode: baseline.Products[0].ProductCode}, {ProductCode: lifecycleFixtureCode, Name: "fixture"},
+	}, cfg.Canonical.SourceID, at), at)
+	pending, delay := o.processOnce()
+	o = open()
+	entry := o.state.Active
+	if !pending || delay != protectedWritePreflightRetry || len(sockets) != 1 || sockets[0].send != 0 || sockets[0].close != 1 ||
+		entry == nil || entry.Attempts != 0 || entry.OutcomeUnknown || entry.FailureCode != "witness_preflight_upgrade_auth_rejected" ||
+		o.productCreations.state.Seen[lifecycleFixtureCode].NativeWitness != nil || readCount.Load() != 0 {
+		t.Fatal("failed connection left a possible-write reservation, discarded the closed diagnostic or used a fallback")
+	}
+	o.processOnce()
+	o = open()
+	if len(sockets) != 2 || sockets[1].send != 1 || o.productCreations.state.Seen[lifecycleFixtureCode].NativeWitness == nil ||
+		o.state.Active.FailureCode != "witness_offer_response_failed" {
+		t.Fatal("one actual command did not leave its exact ambiguous reservation and typed diagnostic")
+	}
+	o.processOnce()
+	if len(sockets) != 2 || readCount.Load() != 1 || o.state.Active.FailureCode != "witness_offer_response_failed" {
+		t.Fatal("unknown write was retried or its first diagnostic was lost to a status read")
+	}
+	clock = clock.Add(sourceDeliveryRetryMaximum)
+	o.processOnce()
+	pending, delay = o.processOnce()
+	o = open()
+	entry = o.state.Active
+	if !pending || delay != protectedWritePreflightRetry || len(sockets) != 3 || sockets[2].send != 0 ||
+		entry == nil || entry.Attempts != 0 || entry.OutcomeUnknown || entry.FailureCode != "catalog_preflight_upgrade_auth_rejected" ||
+		!o.productCreations.state.Seen[lifecycleFixtureCode].NativeWitness.WitnessOK || readCount.Load() != 2 {
+		t.Fatal("failed connection reserved a catalog write or dropped the exact previously committed witness")
+	}
+	o.processOnce()
+	o = open()
+	entry = o.state.Active
+	if len(sockets) != 4 || sockets[3].send != 1 || entry.Attempts != 1 || !entry.OutcomeUnknown ||
+		entry.FailureCode != "catalog_offer_response_failed" {
+		t.Fatal("one actual catalog receive did not preserve its typed unknown outcome")
+	}
+	o.processOnce()
+	if len(sockets) != 4 || readCount.Load() != 3 || o.state.Active.FailureCode != "catalog_offer_response_failed" {
+		t.Fatal("catalog status probe replayed the write or erased its first diagnostic")
+	}
+}
+
+func TestProtectedCreationLinkUsesFreshClientWithoutReplacingReadClient(t *testing.T) {
+	s, _, cfg, base, _ := protectedRuntimeFixture(t, "https://owner.invalid")
+	cfg.Canonical.Pricing.Digitalogic.CommandWebSocketURL = "wss://owner.invalid/wordpress-ws"
+	var sockets []*protectedFreshFixtureSocket
+	s.pricingCommands.factory = func(pricingtransport.Config) (pricingCommandConnection, error) {
+		v := &protectedFreshFixtureSocket{}
+		sockets = append(sockets, v)
+		return v, nil
+	}
+	read, err := s.pricingCommandClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = read.Catalog(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := newProtectedCreationLinkRuntime(s, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(base)
+	for i := 0; i < 2; i++ {
+		if _, code, err := rt.write(t.Context(), cfg, raw, 1024); err != nil || code != http.StatusOK {
+			t.Fatal("fresh protected write not clean", err)
+		}
+	}
+	if len(sockets) != 3 || sockets[0].send != 0 || sockets[0].close != 0 || sockets[1].send != 1 || sockets[1].close != 1 || sockets[2].send != 1 || sockets[2].close != 1 {
+		t.Fatal("protected writes reused or replaced the read connection, or did not close one-shot clients")
+	}
+	if again, err := s.pricingCommandClient(cfg); err != nil || again != read {
+		t.Fatal("ordinary read session policy was changed")
 	}
 }

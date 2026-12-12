@@ -27,6 +27,8 @@ func (f *fakePricingCommands) Catalog(context.Context) (json.RawMessage, error) 
 	f.catalogs++
 	return json.RawMessage(`{"schema":"digitalogic.integration-catalog","revision":"owner-r1","currency":{"local":"IRT","cny_to_local":30000,"cny_to_irt":30000},"pricing":{"authority":"php","formula_id":"landed_price"},"shipping_methods":[]}`), nil
 }
+func (*fakePricingCommands) PrepareReceive(context.Context) error { return nil }
+
 func (f *fakePricingCommands) Receive(_ context.Context, envelope []byte) (json.RawMessage, error) {
 	f.receives++
 	if f.fail {

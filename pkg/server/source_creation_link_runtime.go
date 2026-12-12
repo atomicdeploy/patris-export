@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"github.com/atomicdeploy/patris-export/pkg/appconfig"
 	"github.com/atomicdeploy/patris-export/pkg/canonical"
 	"github.com/atomicdeploy/patris-export/pkg/pricingcatalog"
+	"github.com/atomicdeploy/patris-export/pkg/pricingtransport"
 	"github.com/atomicdeploy/patris-export/pkg/updateout"
 )
 
@@ -118,22 +120,67 @@ func (rt *protectedCreationLinkRuntime) checkBody(cfg appconfig.Config, raw []by
 // Every write goes through the pinned route chosen at startup. The WSS path
 // uses the existing command and its exact data.json bytes; there is no HTTP
 // fallback after a socket error. A caller has already persisted the attempt.
-func (rt *protectedCreationLinkRuntime) write(ctx context.Context, cfg appconfig.Config, raw []byte, replyLimit int) ([]byte, int, error) {
+type protectedCreationPreparedWrite struct {
+	rt     *protectedCreationLinkRuntime
+	client pricingCommandConnection
+}
+
+func (rt *protectedCreationLinkRuntime) prepareWrite(ctx context.Context, cfg appconfig.Config, raw []byte) (*protectedCreationPreparedWrite, error) {
 	if !rt.checkBody(cfg, raw) {
-		return nil, 0, errSourceProductLifecycleScope
+		return nil, errSourceProductLifecycleScope
 	}
+	if _, _, ok := protectedCreationLinkCredentials(cfg); !ok {
+		return nil, &pricingtransport.Error{Code: "invalid_configuration"}
+	}
+	p := &protectedCreationPreparedWrite{rt: rt}
 	if rt.commandWS {
-		if _, _, ok := protectedCreationLinkCredentials(cfg); !ok {
-			return nil, 0, errSourceDeliveryReceiptProbe
+		client, err := rt.server.pricingCommandClientPolicy(cfg, false)
+		if err != nil {
+			return nil, err
 		}
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := client.PrepareReceive(ctx); err != nil {
+			_ = client.Close()
+			return nil, err
+		}
+		p.client = client
+	}
+	return p, nil
+}
+
+func (p *protectedCreationPreparedWrite) close() {
+	if p != nil && p.client != nil {
+		_ = p.client.Close()
+	}
+}
+
+func (rt *protectedCreationLinkRuntime) write(ctx context.Context, cfg appconfig.Config, raw []byte, replyLimit int) ([]byte, int, error) {
+	p, err := rt.prepareWrite(ctx, cfg, raw)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer p.close()
+	return p.write(ctx, cfg, raw, replyLimit)
+}
+
+func (p *protectedCreationPreparedWrite) write(ctx context.Context, cfg appconfig.Config, raw []byte, replyLimit int) ([]byte, int, error) {
+	if p.client != nil {
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		client, err := rt.server.pricingCommandClient(cfg)
+		data, err := p.client.Receive(ctx, raw)
 		if err != nil {
+			// The actual command client only exposes its closed remote code,
+			// never its message, URL or unbounded response. Preserve it for
+			// the durable delivery diagnostic without authorizing any retry.
+			var classified interface{ SafeTransportFailure() (string, bool) }
+			if errors.As(err, &classified) {
+				value, unknown := classified.SafeTransportFailure()
+				return nil, 0, &pricingtransport.Error{Code: closedWitnessFailureCode(value, "transport_unavailable"), OutcomeUnknown: unknown}
+			}
 			return nil, 0, errSourceDeliveryReceiptProbe
 		}
-		data, err := client.Receive(ctx, raw)
-		if err != nil || !json.Valid(data) || len(data) > replyLimit {
+		if !json.Valid(data) || len(data) > replyLimit {
 			return nil, 0, errSourceDeliveryReceiptProbe
 		}
 		response, err := json.Marshal(struct {
@@ -145,7 +192,7 @@ func (rt *protectedCreationLinkRuntime) write(ctx context.Context, cfg appconfig
 		}
 		return response, http.StatusOK, nil
 	}
-	return rt.post(ctx, cfg, rt.deliveryURL, raw, replyLimit)
+	return p.rt.post(ctx, cfg, p.rt.deliveryURL, raw, replyLimit)
 }
 
 // Read-only status stays on the established HTTPS receipt route for either
