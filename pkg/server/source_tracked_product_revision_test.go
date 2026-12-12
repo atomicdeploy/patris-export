@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -99,5 +100,35 @@ func TestTrackedProductRevisionUsesOneParentAndOnlyPermittedPatrisFacts(t *testi
 	}
 	if stale, err := prepareSourceTrackedProductRevision(true, o.productCreations.state, lifecycleFixtureCode, &e.Current, first); stale != nil || err != nil {
 		t.Fatal("stale snapshot generated edit")
+	}
+	if path := os.Getenv("PATRIS_FIXTURE_EXPORT_TRACKED_REVISION_JSON"); path != "" {
+		// Synthetic contract export only. The test owns a fresh local file;
+		// none of these records or frame bytes comes from a running process.
+		latestStock := makeSnapshot("Third safe title", 22, at.Add(5*time.Second))
+		sameFacts, err := prepareSourceTrackedProductRevision(true, o.productCreations.state, lifecycleFixtureCode, &again.Current, latestStock)
+		if err != nil || sameFacts == nil || sameFacts.Current.FactsSHA != again.Current.FactsSHA {
+			t.Fatal("raw-only synthetic variant did not retain the same safe facts")
+		}
+		type vector struct {
+			Label string `json:"label"`
+			SHA   string `json:"sha256"`
+			Body  []byte `json:"raw_base64"`
+		}
+		frames := []vector{{"creation", lifecycleHash(raw), raw}, {"update1", lifecycleHash(wire), wire}}
+		for i, candidate := range []*sourceTrackedProductRevision{again, sameFacts} {
+			b, err := sourceTrackedProductUpdateFrameBytes(uint64(i+3), candidate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			frames = append(frames, vector{[]string{"update2", "raw_only_no_render_change"}[i], lifecycleHash(b), b})
+		}
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := json.NewEncoder(f).Encode(frames); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
