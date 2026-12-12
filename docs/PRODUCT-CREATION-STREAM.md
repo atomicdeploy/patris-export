@@ -108,6 +108,58 @@ reconnect and ACK shapes are unchanged. The source outbox health projection
 reports whether the tracked observer is enabled and its floor/deferred
 counts, never the product data itself.
 
+### Optional evidence for a later applied Woo revision
+
+`send_updates.lifecycle_stream.track_woo_evidence` defaults to false. It
+requires tracked updates and the already scoped Patris-to-Woo source
+credential (at least 32 bytes). This is separate from edit-only notification
+admission. It does not by itself send an attestation or change the tracked or
+catalog wire body.
+
+For an ordinary catalog dispatch, the outbox pins the current local tracked
+capture and explicitly transmitted row, independent catalog revision, exact
+event/generation time, and SHA-256 of the existing bytes. It recognizes
+acknowledged, reserved and queued/coalesced captures without assigning new
+IDs. For a delta, its full snapshot proves the exact transmitted row
+projection, but an omitted or quarantined row cannot prove delivery. The
+record hash must match exactly. A later receipt can finalize a binding only
+when the protected native read reports the same current event ID, raw input
+revision and generation time with `applied` and zero pending/deferred rows.
+After an ordinary complete response, one optional bounded status read is
+shared across all bound rows in that event; it never retries a write. No
+confirmed mapping is emitted if that read is absent or inconclusive. The
+protected first-creation envelope and its separate continuation protocol
+are deliberately unchanged.
+
+The read-only internal handoff requires the acknowledged tracked head and
+the current native catalog head to still match. The signed, base64-encoded
+payload schema is `patris.tracked-woo-crosswalk.v1`; its wrapper uses
+`patris.tracked-woo-crosswalk-admission.v1` and a lowercase hex
+HMAC-SHA256. The MAC input is the wrapper schema, one NUL byte, then the
+exact decoded payload bytes. The secret stays in the existing scoped
+Patris/WordPress sites; neither n8n nor Telegram receives it. This is a
+source-side attestation, not authority to mark Woo ready. The WordPress
+owner must authenticate it and independently reread the current native
+receipt, exact raw row and Woo ownership/projection under its delivery lock.
+The n8n owner separately rejects stale effects and requires a previously
+proved message reference.
+
+`send_updates.lifecycle_stream.stage_tracked_woo` separately opts in to
+the WordPress handoff; it defaults to false and requires `track_woo_evidence`
+and the existing protected, same-origin pricing command WSS. After ordinary
+catalog work, the same outbox worker stages only a current, tracked-ACKed,
+native-applied proof. It freezes the compact sealed JSON (no added newline)
+and one candidate identity in its existing durable creation journal before
+issuing `digitalogic_stage_patris_tracked_woo` with that exact string as
+`data.json`. A successful `queued` or `duplicate` receipt proves custody
+only. If the command result cannot be established, including across restart,
+it only calls `digitalogic_get_patris_tracked_woo_status` with the exact
+candidate, update and catalog IDs and sealed-byte SHA-256; it never
+automatically stages that update again, even after an exact `not_found`.
+There is no REST fallback, new subscriber, or Telegram action in this
+handoff. WordPress continues to independently verify Woo and own its
+notification dispatcher.
+
 Use WSS with normal certificate and peer verification, or use the loopback
 socket through an existing authenticated encrypted tunnel/relay that connects
 from loopback. A plaintext direct LAN connection and spoofed forwarding

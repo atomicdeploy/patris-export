@@ -50,28 +50,31 @@ type sourceProductCreationsState struct {
 	Seen map[string]*sourceProductCreation `json:"seen"`
 	// Reserved wire anchors are stored once per catalog body, not once per
 	// Code. They do not prove a successful send or Woo commit.
-	CatalogAnchors map[string]sourceCreationLinkAnchor `json:"catalog_anchors,omitempty"`
-	NativeHead     *sourceNativeCatalogHead            `json:"native_head,omitempty"`
-	Stream         *sourceCreationStreamState          `json:"lifecycle_stream,omitempty"`
-	TrackedPending *sourceTrackedProductPending        `json:"tracked_pending,omitempty"`
+	CatalogAnchors  map[string]sourceCreationLinkAnchor `json:"catalog_anchors,omitempty"`
+	NativeHead      *sourceNativeCatalogHead            `json:"native_head,omitempty"`
+	Stream          *sourceCreationStreamState          `json:"lifecycle_stream,omitempty"`
+	TrackedPending  *sourceTrackedProductPending        `json:"tracked_pending,omitempty"`
+	TrackedWooOffer *sourceTrackedWooOffer              `json:"tracked_woo_offer,omitempty"`
 	// First native-proof input from which the local-only Patris projection
 	// was qualified. This is not a new receiver receipt or a Woo marker.
 	LocalPatrisInput *sourceDeliveryContractIdentity `json:"local_patris_input,omitempty"`
 }
 
 type sourceProductCreation struct {
-	EventID         string                          `json:"event_id"`
-	SourceRevision  string                          `json:"source_revision"`
-	SnapshotEventID string                          `json:"snapshot_event_id"`
-	ObservedAt      time.Time                       `json:"source_observed_at"`
-	Delivery        *sourceLifecycleRecord          `json:"lifecycle,omitempty"`
-	Witness         *sourceCreationWitness          `json:"capture_witness,omitempty"`
-	CatalogAnchor   string                          `json:"catalog_anchor,omitempty"`
-	NativeWitness   *sourceNativeWitness            `json:"native_witness,omitempty"`
-	StreamSequence  uint64                          `json:"stream_sequence,omitempty"`
-	TrackedHead     *sourceTrackedProductStoredHead `json:"tracked_head,omitempty"`
-	TrackedObserved *sourceTrackedObservation       `json:"tracked_observed,omitempty"`
-	TrackedQueued   *sourceTrackedObservation       `json:"tracked_queued,omitempty"`
+	EventID          string                          `json:"event_id"`
+	SourceRevision   string                          `json:"source_revision"`
+	SnapshotEventID  string                          `json:"snapshot_event_id"`
+	ObservedAt       time.Time                       `json:"source_observed_at"`
+	Delivery         *sourceLifecycleRecord          `json:"lifecycle,omitempty"`
+	Witness          *sourceCreationWitness          `json:"capture_witness,omitempty"`
+	CatalogAnchor    string                          `json:"catalog_anchor,omitempty"`
+	NativeWitness    *sourceNativeWitness            `json:"native_witness,omitempty"`
+	StreamSequence   uint64                          `json:"stream_sequence,omitempty"`
+	TrackedHead      *sourceTrackedProductStoredHead `json:"tracked_head,omitempty"`
+	TrackedObserved  *sourceTrackedObservation       `json:"tracked_observed,omitempty"`
+	TrackedQueued    *sourceTrackedObservation       `json:"tracked_queued,omitempty"`
+	TrackedCatalog   *sourceTrackedCatalogBinding    `json:"tracked_catalog,omitempty"`
+	TrackedWooResult *sourceTrackedWooResult         `json:"tracked_woo_result,omitempty"`
 }
 
 // Store only the parts not already retained on the creation record itself.
@@ -293,6 +296,9 @@ func validSourceProductCreations(state sourceProductCreationsState) bool {
 			return false
 		}
 	}
+	if state.TrackedWooOffer != nil && (!creationLink || !state.TrackedWooOffer.valid(state)) {
+		return false
+	}
 	for code, event := range state.Seen {
 		if !validDiscoveryKey(code) {
 			return false
@@ -303,6 +309,9 @@ func validSourceProductCreations(state sourceProductCreationsState) bool {
 				(lifecycle && !event.Delivery.valid(state, code, event)) || (!lifecycle && event.Delivery != nil) ||
 				(creationLink && !event.Witness.valid()) || (!creationLink && (event.Witness != nil || event.CatalogAnchor != "" || event.NativeWitness != nil)) ||
 				(event.NativeWitness != nil && event.CatalogAnchor == "") ||
+				(event.TrackedWooResult != nil &&
+					(!creationLink || state.Stream == nil || !state.Stream.TelegramGranted || event.TrackedHead == nil ||
+						!event.TrackedWooResult.valid())) ||
 				(event.Witness != nil && event.Witness.StaffFactsJSON != "" &&
 					(state.Stream == nil || !state.Stream.TelegramGranted || event.StreamSequence == 0)) {
 				return false

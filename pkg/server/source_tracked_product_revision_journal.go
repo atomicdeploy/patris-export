@@ -21,10 +21,11 @@ type sourceTrackedProductPending struct {
 
 type sourceTrackedProductStoredHead struct {
 	sourceTrackedProductRevisionHead
-	Cursor   uint64 `json:"cursor"`
-	EventID  string `json:"event_id"`
-	EventSHA string `json:"event_sha256"`
-	FrameSHA string `json:"frame_sha256"`
+	Cursor            uint64 `json:"cursor"`
+	EventID           string `json:"event_id"`
+	EventSHA          string `json:"event_sha256"`
+	FrameSHA          string `json:"frame_sha256"`
+	CaptureSnapshotID string `json:"capture_snapshot_id,omitempty"`
 }
 
 func (head sourceTrackedProductStoredHead) ack() sourceCreationStreamAck {
@@ -115,7 +116,7 @@ func (outbox *sourceDeliveryOutbox) reserveTrackedProductRevision(enabled bool, 
 	return true, nil
 }
 
-func (state sourceProductCreationsState) withTrackedProductAck(ack sourceCreationStreamAck) sourceProductCreationsState {
+func (state sourceProductCreationsState) withTrackedProductAck(ack sourceCreationStreamAck, trackWooEvidence bool) sourceProductCreationsState {
 	pending := state.TrackedPending
 	code := pending.Revision.Code
 	record := *state.Seen[code]
@@ -125,6 +126,9 @@ func (state sourceProductCreationsState) withTrackedProductAck(ack sourceCreatio
 		EventID:                          ack.EventID,
 		EventSHA:                         ack.EventSHA,
 		FrameSHA:                         ack.FrameSHA,
+	}
+	if trackWooEvidence {
+		record.TrackedHead.CaptureSnapshotID = pending.Revision.Capture.SnapshotID
 	}
 	state.Seen = maps.Clone(state.Seen)
 	state.Seen[code] = &record

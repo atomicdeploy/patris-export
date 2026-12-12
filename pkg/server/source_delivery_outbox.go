@@ -104,7 +104,8 @@ func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox
 			}
 			return newSourceDeliveryOutboxWithLifecycle(server, path, binding)
 		}
-		if lifecycleStreamEnabled(cfg.SendUpdates) || lifecycleStreamTelegramRequested(cfg.SendUpdates) {
+		if lifecycleStreamEnabled(cfg.SendUpdates) || lifecycleStreamTelegramRequested(cfg.SendUpdates) ||
+			(cfg.SendUpdates.LifecycleStream != nil && (cfg.SendUpdates.LifecycleStream.TrackWooEvidence || cfg.SendUpdates.LifecycleStream.StageTrackedWoo)) {
 			return nil, errSourceProductLifecycleScope
 		}
 	}
@@ -522,7 +523,7 @@ func (outbox *sourceDeliveryOutbox) start(ctx context.Context, group *sync.WaitG
 		}()
 	}
 	outbox.mu.Lock()
-	pending := outbox.state.Active != nil
+	pending := outbox.state.Active != nil || stageTrackedWooOn(outbox.productCreations)
 	outbox.mu.Unlock()
 	if pending {
 		outbox.signal()
@@ -541,6 +542,9 @@ func (outbox *sourceDeliveryOutbox) run(ctx context.Context) {
 		retry = nil
 		for {
 			pending, delay := outbox.processOnce()
+			if !pending && delay == 0 {
+				pending, delay = outbox.processTrackedWooOnce(ctx)
+			}
 			if !pending {
 				break
 			}
@@ -616,6 +620,9 @@ func (outbox *sourceDeliveryOutbox) processOnce() (bool, time.Duration) {
 				outbox.mu.Unlock()
 				return true, outbox.retryDelay(entry.ProbeAttempts)
 			}
+			if confirmed {
+				outbox.applyTrackedCatalogReceiptLocked(entry, probe)
+			}
 			pending, persistErr := outbox.completeActiveLocked(entry, probe.Source)
 			outbox.mu.Unlock()
 			if persistErr != nil {
@@ -662,6 +669,7 @@ func (outbox *sourceDeliveryOutbox) processOnce() (bool, time.Duration) {
 		outbox.mu.Unlock()
 		return pending, 0
 	}
+	trackedEvidence := outbox.prepareTrackedCatalogLocked(cfg, entry)
 	entry.Attempts++
 	entry.State = "attempting"
 	entry.OutcomeUnknown = true
@@ -684,6 +692,23 @@ func (outbox *sourceDeliveryOutbox) processOnce() (bool, time.Duration) {
 	}
 	result, terminalCode, dispatchErr := outbox.deliver(deliveryConfig, entry.Event, entry.PreparedAt, entry.QueuedAt)
 	success := dispatchErr == nil && terminalCode == "receipt_received"
+	nativeComplete := success && nativeCatalogReceiptComplete(result, sourceDeliveryEntryContract(&entry))
+	var trackedReceipt sourceDeliveryReceiptProbe
+	var trackedReceiptOK bool
+	if nativeComplete && trackedEvidence {
+		// Actual catalog delivery completed; use the existing bounded
+		// authenticated status read, never another write, for the stronger
+		// exact typed evidence required by the optional tracked crosswalk.
+		ctx := outbox.server.backgroundCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+		var err error
+		trackedReceipt, err = outbox.probe(bounded, cfg, sourceDeliveryEntryContract(&entry))
+		cancel()
+		trackedReceiptOK = err == nil
+	}
 	outbox.mu.Lock()
 	defer outbox.mu.Unlock()
 	if outbox.state.Active == nil || sourceDeliveryEntryID(outbox.state.Active) != sourceDeliveryEntryID(&entry) {
@@ -694,8 +719,11 @@ func (outbox *sourceDeliveryOutbox) processOnce() (bool, time.Duration) {
 		if result.Delivery != nil {
 			completedSource = result.Delivery.Source
 		}
-		if err := outbox.retainNativeCatalogHeadLocked(entry, nativeCatalogReceiptComplete(result, sourceDeliveryEntryContract(&entry))); err != nil {
+		if err := outbox.retainNativeCatalogHeadLocked(entry, nativeComplete); err != nil {
 			return true, outbox.retryDelay(entry.Attempts)
+		}
+		if trackedReceiptOK {
+			outbox.applyTrackedCatalogReceiptLocked(entry, trackedReceipt)
 		}
 		pending, err := outbox.completeActiveLocked(entry, completedSource)
 		if err != nil {
@@ -840,6 +868,13 @@ func (outbox *sourceDeliveryOutbox) status() map[string]interface{} {
 	}
 	if latest := outbox.state.Latest; latest != nil {
 		result["coalesced_latest"] = sourceDeliveryStatusEntry(latest)
+	}
+	if j := outbox.productCreations; stageTrackedWooOn(j) {
+		phase := ""
+		if j.state.TrackedWooOffer != nil {
+			phase = j.state.TrackedWooOffer.Phase
+		}
+		result["tracked_woo_custody"] = map[string]interface{}{"enabled": true, "reservation_phase": phase}
 	}
 	if journal := outbox.productCreations; journal != nil {
 		result["product_creation_capture"] = map[string]any{
