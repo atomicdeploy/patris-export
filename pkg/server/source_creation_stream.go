@@ -18,6 +18,7 @@ type sourceCreationStreamConfig struct {
 	consumerID     string
 	tokenEnv       string
 	notifyTelegram bool
+	trackUpdates   bool
 }
 
 func lifecycleStreamEnabled(cfg updateout.Config) bool {
@@ -45,18 +46,18 @@ func sameCreationStreamConfig(left, right *updateout.LifecycleStreamConfig) bool
 func protectedCreationStreamConfig(cfg appconfig.Config) (*sourceCreationStreamConfig, error) {
 	delivery := updateout.Normalize(cfg.SendUpdates)
 	if !lifecycleStreamEnabled(delivery) {
-		if lifecycleStreamTelegramRequested(delivery) {
+		if lifecycleStreamTelegramRequested(delivery) || (delivery.LifecycleStream != nil && delivery.LifecycleStream.TrackUpdates) {
 			return nil, errSourceProductLifecycleScope
 		}
 		return nil, nil
 	}
 	stream := delivery.LifecycleStream
-	if !creationLinkEnabled(delivery) || !validLifecycleText(stream.ConsumerID) || !portableEnvironmentReference(stream.TokenEnv) ||
+	if !creationLinkEnabled(delivery) || (stream.TrackUpdates && !stream.NotifyTelegram) || !validLifecycleText(stream.ConsumerID) || !portableEnvironmentReference(stream.TokenEnv) ||
 		strings.EqualFold(stream.TokenEnv, delivery.ProductSyncSecretEnv) ||
 		strings.EqualFold(stream.TokenEnv, cfg.Canonical.Pricing.Digitalogic.BearerTokenEnv) {
 		return nil, errSourceProductLifecycleScope
 	}
-	config := &sourceCreationStreamConfig{consumerID: stream.ConsumerID, tokenEnv: stream.TokenEnv, notifyTelegram: stream.NotifyTelegram}
+	config := &sourceCreationStreamConfig{consumerID: stream.ConsumerID, tokenEnv: stream.TokenEnv, notifyTelegram: stream.NotifyTelegram, trackUpdates: stream.TrackUpdates}
 	source, owner, ok := protectedCreationLinkCredentials(cfg)
 	token := config.token()
 	if !ok || token == "" || secureTokenEqual(token, source) || secureTokenEqual(token, owner) {
@@ -119,7 +120,7 @@ func validSourceCreationStream(state sourceProductCreationsState) bool {
 			return false
 		}
 		for _, record := range state.Seen {
-			if record != nil && (record.StreamSequence != 0 || record.TrackedHead != nil) {
+			if record != nil && (record.StreamSequence != 0 || record.TrackedHead != nil || record.TrackedObserved != nil || record.TrackedQueued != nil) {
 				return false
 			}
 		}
@@ -142,6 +143,11 @@ func validSourceCreationStream(state sourceProductCreationsState) bool {
 		}
 		ordinals[record.StreamSequence] = true
 		count++
+		if (record.TrackedObserved != nil || record.TrackedQueued != nil) && (!stream.TelegramGranted ||
+			(record.TrackedObserved != nil && !record.TrackedObserved.valid()) ||
+			(record.TrackedQueued != nil && (record.TrackedObserved == nil || !record.TrackedQueued.valid() || trackedObservationAfter(record.TrackedQueued, record.TrackedObserved)))) {
+			return false
+		}
 		if record.StreamSequence == stream.Acked {
 			lastMatched = stream.LastReceipt.matches(record, stream.LastReceipt.FrameSHA)
 		}
@@ -244,6 +250,10 @@ func sourceCreationFrameBytes(code string, record *sourceProductCreation) ([]byt
 // The socket loop calls this once for the current cursor. Reconnect starts
 // with the selector, not another admission or an implicit frame replay.
 func (outbox *sourceDeliveryOutbox) nextCreationStreamFrame() (raw []byte, receiptOnly bool, err error) {
+	return outbox.nextCreationStreamFrameForConsumer(true)
+}
+
+func (outbox *sourceDeliveryOutbox) nextCreationStreamFrameForConsumer(tracked bool) (raw []byte, receiptOnly bool, err error) {
 	outbox.mu.Lock()
 	defer outbox.mu.Unlock()
 	journal, ok := outbox.creationStreamLocked()
@@ -255,6 +265,11 @@ func (outbox *sourceDeliveryOutbox) nextCreationStreamFrame() (raw []byte, recei
 		return nil, false, nil
 	}
 	if pending := journal.state.TrackedPending; pending != nil && pending.Cursor == stream.Acked+1 {
+		if !tracked {
+			// A creation-only peer must never receive/advance an unknown
+			// update frame. Keep the durable exact cursor for its owner.
+			return nil, false, nil
+		}
 		id := pending.ack()
 		if stream.OfferedFrameSHA != "" {
 			raw, err := json.Marshal(sourceCreationStreamStatus{sourceCreationStreamSchema, "receipt_required", id.Cursor,
@@ -355,5 +370,12 @@ func (outbox *sourceDeliveryOutbox) acknowledgeCreationStream(ack sourceCreation
 	updated := *stream
 	updated.Acked, updated.OfferedFrameSHA, updated.LastReceipt = ack.Cursor, "", &ack
 	candidate.Stream = &updated
+	if journal.lifecycle.stream.trackUpdates {
+		var err error
+		candidate, err = reserveNextObservedTrackedRevision(candidate)
+		if err != nil {
+			return err
+		}
+	}
 	return journal.persist(candidate)
 }

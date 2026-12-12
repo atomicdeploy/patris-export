@@ -42,7 +42,7 @@ func localPatrisInputProof(journal *sourceProductCreations) *sourceDeliveryContr
 	return journal.state.LocalPatrisInput
 }
 
-func (s *Server) captureLocalPatrisCreation(ctx context.Context, options recordpipe.Options, raw []map[string]interface{}, dbPath string, observed time.Time) error {
+func (s *Server) captureLocalPatrisCreation(ctx context.Context, options recordpipe.Options, raw []map[string]interface{}, dbPath string, observed time.Time, allowTrackedUpdate bool) error {
 	outbox := s.sourceDeliveryOutbox
 	if outbox == nil || options.Raw || !options.Canonical.HashesEnabled() || !pricingcatalog.Configured(options.Canonical.Pricing) ||
 		options.Canonical.Pricing.UseSalePriceDirectFallback {
@@ -78,6 +78,13 @@ func (s *Server) captureLocalPatrisCreation(ctx context.Context, options recordp
 		return err
 	}
 	if journal.captured > before {
+		outbox.signalCreationStream()
+	}
+	wake, err := journal.observeTrackedProducts(snapshot, observed, allowTrackedUpdate)
+	if err != nil {
+		return err
+	}
+	if wake {
 		outbox.signalCreationStream()
 	}
 	return nil

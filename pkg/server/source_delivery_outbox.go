@@ -821,6 +821,23 @@ func (outbox *sourceDeliveryOutbox) status() map[string]interface{} {
 			result[key] = value
 		}
 	}
+	if j := outbox.productCreations; j != nil && j.lifecycle != nil && j.lifecycle.stream != nil && j.lifecycle.stream.trackUpdates {
+		var observed, queued int
+		for _, record := range j.state.Seen {
+			if record == nil {
+				continue
+			}
+			if record.TrackedObserved != nil {
+				observed++
+			}
+			if record.TrackedQueued != nil {
+				queued++
+			}
+		}
+		result["tracked_product_updates"] = map[string]any{
+			"enabled": true, "observed_count": observed, "queued_count": queued, "reserved": j.state.TrackedPending != nil,
+		}
+	}
 	if latest := outbox.state.Latest; latest != nil {
 		result["coalesced_latest"] = sourceDeliveryStatusEntry(latest)
 	}

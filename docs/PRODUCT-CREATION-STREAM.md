@@ -3,9 +3,10 @@
 The existing `GET /ws` route has two distinct uses. A normal viewer connection
 receives the current dataset and differences for display. A successful
 negotiation of the exact **`patris.lifecycle`** WebSocket subprotocol exposes
-only genuine first-capture entries from the V4 journal, in durable sequence
-order. It never emits viewer rows, changes, categories, or history. It is not
-the outgoing WordPress command WebSocket.
+genuine first-capture entries from the V4 journal, in durable sequence order.
+The opt-in edit-only extension below can add newly observed revisions of
+those same products. Neither mode emits raw viewer rows or replays history.
+This is not the outgoing WordPress command WebSocket.
 
 The direct Office adapter can take custody and queue a first notification
 before the corresponding product reaches WooCommerce. The ordinary catalog
@@ -36,7 +37,8 @@ of `send_updates` in the protected server configuration:
     "enabled": true,
     "consumer_id": "example-office-broker",
     "token_env": "PATRIS_LIFECYCLE_STREAM_TOKEN",
-    "notify_telegram": false
+    "notify_telegram": false,
+    "track_updates": false
   }
 }
 ```
@@ -71,6 +73,40 @@ still retained. Do not pause a Telegram-granted epoch by changing its source
 policy: the same journal refuses startup under a different grant or without
 its stream binding. Pause the subscriber at its managed boundary instead;
 pending source evidence and confirmed receipts remain intact.
+
+### Optional tracked product edits
+
+Only an already Telegram-granted stream may opt into
+`send_updates.lifecycle_stream.track_updates`. Leave it absent or false
+until the same enrolled consumer has its exact edit-only intake and
+same-message effect authority enabled. Do not change the source epoch,
+consumer, original record, or any existing cursor during this rollout.
+Restart the producer through its managed task with the same protected
+configuration and journal. Older binaries cannot reopen the new tracking
+fields after tracking first persists state; pause the compatible
+implementation rather than reverting a live journal to a pre-upgrade copy.
+
+Startup and overflow recovery silently establish the latest trusted Patris
+observation for each captured product. They do not manufacture a revision
+from differences accumulated while tracking was disabled. A later
+filesystem observation may offer verified title/unit/weight/category/serial
+changes on the same global cursor even when Woo pricing is unavailable.
+The original creation, callback/message reference and source bytes never
+change. Stock-only changes to an otherwise unmodified visible projection
+can advance the raw lineage with no edit. Stock, prices, costs and inferred
+Woo availability never enter this update frame. Before external delivery,
+only an unreserved candidate per product may coalesce; any reserved frame
+is immutable and only exact custody can advance its cursor.
+
+The compatible authenticated consumer sends
+`X-Patris-Track-Updates: 1` on its existing WebSocket upgrade. This header
+does not grant authority: it cannot replace the dedicated bearer and
+enrolled consumer scope. A creation-only connection does not receive or
+advance a reserved update; reconnect the compatible owner with its
+unchanged durable ledger. The existing `subscribe`, `hello`, receipt-only
+reconnect and ACK shapes are unchanged. The source outbox health projection
+reports whether the tracked observer is enabled and its floor/deferred
+counts, never the product data itself.
 
 Use WSS with normal certificate and peer verification, or use the loopback
 socket through an existing authenticated encrypted tunnel/relay that connects
@@ -154,6 +190,7 @@ The server validates the three scope values before offering a result.
 |---|---|---|
 | `hello` | Server | `consumer_id`, `source_id`, `dataset`, `cursor` (last durable ACK, or `"0"`), optional `last_receipt` (the stored ACK object). Does not contain a snapshot. |
 | `creation` | Server | `cursor`; `original` with the exact four existing admission keys (`schema`, `event_id`, `event_sha256`, `event_base64`); `capture` with `snapshot_id`, `source_revision`, `generated_at`; `record_hash`; `product` with the captured optional `title`, `unit`, and `weight`, plus the private fields described below when granted. The source and exact Product Code remain in the original event, with leading zeros unchanged. |
+| `update` | Server | Same cursor and exact original wrapper, with typed inner schema `patris.product-updated.edit-only.v1`, immutable `parent_creation`, prior source revision/row hash, current capture and approved `product` facts. The consumer must only edit a message already proven on that original route; this frame cannot authorize a send. |
 | `receipt_required` | Server | `cursor`, `event_id`, `event_sha256`, `frame_sha256`. For an unresolved original offer after reconnect, never includes the original bytes. |
 | `ack` | Client | Exactly `schema`, `type`, `cursor`, `event_id`, `event_sha256`, `frame_sha256`, and `admission_state: "committed"`. An ACK must come from the enrolled consumer's committed intake record, not from socket receipt, RAM, or a provider fallback. |
 | `resume` | Client | Only in response to `receipt_required`: same exact seven keys as ACK, with `type: "resume"` and `admission_state: "absent"`. The enrolled broker must prove exact absence in its authoritative intake with no in-flight commit. The server may return the same hash-matching bytes once per connection, for this cursor only, without modifying its reservation. |

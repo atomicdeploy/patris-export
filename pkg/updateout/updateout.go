@@ -68,6 +68,7 @@ type LifecycleStreamConfig struct {
 	ConsumerID     string `json:"consumer_id" yaml:"consumer_id" toml:"consumer_id"`
 	TokenEnv       string `json:"token_env" yaml:"token_env" toml:"token_env"`
 	NotifyTelegram bool   `json:"notify_telegram,omitempty" yaml:"notify_telegram,omitempty" toml:"notify_telegram,omitempty"`
+	TrackUpdates   bool   `json:"track_updates,omitempty" yaml:"track_updates,omitempty" toml:"track_updates,omitempty"`
 }
 
 // ProductSyncSecretHeader is the single reserved machine-credential header

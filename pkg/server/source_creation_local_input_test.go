@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -160,5 +161,135 @@ func TestLocalPatrisCreationRequiresSeedAndApprovedInputMode(t *testing.T) {
 	observeCreationStreamFixture(t, o, cfg, baseline, start)
 	if baseline.InputMode != canonical.InputModeGoProjection || localPatrisInputProof(o.productCreations) != nil {
 		t.Fatal("Go-priced input was misclassified for early Patris capture")
+	}
+}
+
+func TestTrackedProductWatcherProspectiveUpdatesUseExistingSocketDuringPricingOutage(t *testing.T) {
+	owner := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer owner.Close()
+	s, path, cfg, _, baselineTime := protectedRuntimeFixture(t, owner.URL)
+	base := map[string]interface{}{"Code": "102001011", "Name": "existing article", "ANBAR1": 1}
+	options := s.recordOptions()
+	options.GeneratedAt, options.CatalogProvider = baselineTime, localPatrisCaptureProvider{}
+	result, err := recordpipe.BuildContext(t.Context(), []map[string]interface{}{base}, "kala.db", options)
+	if err != nil || result.Contract == nil || result.Contract.InputMode != canonical.InputModePatrisInputs {
+		t.Fatal("cannot make actual qualified input fixture", err)
+	}
+	baseline := result.Contract
+	cfg.SendUpdates.CreationLink.Baseline = updateout.CreationLinkBaseline{EventID: baseline.EventID, Revision: baseline.Source.Revision, GeneratedAt: baseline.GeneratedAt}
+	cfg.SendUpdates.LifecycleStream = &updateout.LifecycleStreamConfig{Enabled: true, ConsumerID: streamTestConsumer, TokenEnv: streamTestTokenEnv, NotifyTelegram: true}
+	t.Setenv(streamTestTokenEnv, streamTestToken)
+	open := func() *sourceDeliveryOutbox {
+		t.Helper()
+		if err := s.config.Replace(cfg); err != nil {
+			t.Fatal(err)
+		}
+		o, err := newSourceDeliveryOutbox(s, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.sourceDeliveryOutbox = o
+		return o
+	}
+	o := open()
+	observeCreationStreamFixture(t, o, cfg, baseline, baselineTime)
+	row := func(title string, stock int) []map[string]interface{} {
+		return []map[string]interface{}{base, {"Code": lifecycleFixtureCode, "Name": title, "ANBAR1": stock}}
+	}
+	observed := time.Now().UTC().Add(-30 * time.Second)
+	nextObservation := func() time.Time {
+		observed = observed.Add(time.Second)
+		return observed
+	}
+	observe := func(title string, stock int, allow bool) {
+		t.Helper()
+		if err := s.captureLocalPatrisCreation(t.Context(), s.recordOptions(), row(title, stock), "kala.db", nextObservation(), allow); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe("original frozen title", 1, true) // before feature opt-in
+	raw, _, err := o.nextCreationStreamFrame()
+	if err != nil || raw == nil {
+		t.Fatal("initial creation not reserved", err)
+	}
+	original := o.productCreations.state.Seen[lifecycleFixtureCode]
+	if err := o.acknowledgeCreationStream(sourceCreationStreamAck{sourceCreationStreamSchema, "ack", 1, original.EventID, original.Delivery.EventSHA256, lifecycleHash(raw), "committed"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg.SendUpdates.LifecycleStream.TrackUpdates = true
+	o = open()
+	observe("historic before activation", 1, false) // the exact startup/catch-up call
+	observe("historic before activation", 2, true)  // new raw stock only, not a visible historical replay
+	if o.productCreations.state.TrackedPending != nil || o.productCreations.state.Stream.Tail != 1 {
+		t.Fatal("opt-in silently changed the already delivered message or fabricated a revision from historical drift")
+	}
+	legacy, _, err := o.nextCreationStreamFrameForConsumer(false)
+	if err != nil || legacy != nil {
+		t.Fatal("upgrading cannot change the legacy consumer's history")
+	}
+	s.dataSource = &canonicalProjectionTestSource{path: "kala.db", rows: row("new visible observed change", 2)}
+	material, _ := json.Marshal(cfg.Canonical.Pricing)
+	s.catalogProviderKey = string(material) + s.pricingCommandFingerprint(cfg)
+	s.catalogProvider = pricingcatalog.NewProviderWithHTTPClient(cfg.Canonical.Pricing, owner.Client())
+	if err := s.broadcastUpdateContext(t.Context(), nextObservation()); err == nil {
+		t.Fatal("strict catalog unexpectedly passed its offline price owner")
+	}
+	pending := o.productCreations.state.TrackedPending
+	if pending == nil || pending.Cursor != 2 || pending.Revision.Parent.EventID != original.EventID ||
+		pending.Revision.Parent.EventSHA != original.Delivery.EventSHA256 || !strings.Contains(pending.Revision.FactsJSON, "new visible observed change") ||
+		strings.Contains(pending.Revision.FactsJSON, "historic") || o.state.Active != nil {
+		t.Fatal("actual watcher failed to defer Woo while preserving the original Patris edit identity")
+	}
+	legacy, _, err = o.nextCreationStreamFrameForConsumer(false)
+	if err != nil || legacy != nil || o.productCreations.state.Stream.OfferedFrameSHA != "" {
+		t.Fatal("legacy consumer was permitted to offer an edit")
+	}
+	observe("first deferred title", 2, true)
+	observe("last deferred title", 2, true)
+	o = open()
+	listener := httptest.NewServer(http.HandlerFunc(s.handleWebSocket))
+	defer listener.Close()
+	h := http.Header{"Authorization": {"Bearer " + streamTestToken}}
+	h.Set(trackedUpdatesHeader, "1")
+	conn := creationStreamTestDial(t, "ws"+strings.TrimPrefix(listener.URL, "http")+"/ws", h, http.StatusSwitchingProtocols)
+	if hello := subscribeCreationStreamFixture(t, conn, baseline.Source.ID); hello.Cursor != 1 || hello.LastReceipt == nil {
+		t.Fatal("source upgrade did not retain the old authenticated cursor")
+	}
+	wire := readCreationStreamFixture(t, conn)
+	if string(wire) != string(pending.Frame) {
+		t.Fatal("late watcher observations changed the already reserved exact bytes")
+	}
+	if err := conn.WriteJSON(pending.ack()); err != nil {
+		t.Fatal(err)
+	}
+	var response struct{ Type string }
+	if json.Unmarshal(readCreationStreamFixture(t, conn), &response) != nil || response.Type != "acknowledged" {
+		t.Fatal("receipt did not reach existing ACK confirmation path")
+	}
+	lastWire := readCreationStreamFixture(t, conn)
+	var update sourceTrackedProductUpdateFrame
+	if json.Unmarshal(lastWire, &update) != nil || update.Type != "update" || update.Cursor != 3 ||
+		strings.Contains(string(update.Product), "first deferred title") || !strings.Contains(string(update.Product), "last deferred title") {
+		t.Fatal("durably coalesced latest observation did not progress without another watch event")
+	}
+	if path := os.Getenv("PATRIS_FIXTURE_EXPORT_TRACKED_WATCHER_JSON"); path != "" {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		type fixture struct {
+			Label string `json:"label"`
+			SHA   string `json:"sha256"`
+			Raw   []byte `json:"raw_base64"`
+		}
+		if err := json.NewEncoder(f).Encode([]fixture{
+			{"creation", lifecycleHash(raw), raw}, {"watcher_update", lifecycleHash(wire), wire},
+			{"coalesced_watcher_update", lifecycleHash(lastWire), lastWire},
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

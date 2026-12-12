@@ -157,6 +157,23 @@ func prepareSourceTrackedProductRevision(enabled bool, state sourceProductCreati
 	if row == nil {
 		return nil, nil
 	} // no fabricated deletion or stock state
+	cats := indexFirstCaptureCategories(snapshot.Categories)
+	facts, ok := sourceTrackedProductFacts(row, cats[row.CategoryCode])
+	if !ok {
+		return nil, errSourceProductLifecycleScope
+	}
+	observation := sourceTrackedObservation{
+		SnapshotID: snapshot.EventID, SourceRevision: snapshot.Source.Revision, GeneratedAt: snapshot.GeneratedAt,
+		RecordHash: row.RecordHash, FactsJSON: facts, ObservedAt: snapshot.GeneratedAt,
+	}
+	return trackedRevisionFromObservation(state, code, prior, observation)
+}
+
+func trackedRevisionFromObservation(state sourceProductCreationsState, code string, prior *sourceTrackedProductRevisionHead, observation sourceTrackedObservation) (*sourceTrackedProductRevision, error) {
+	original := state.Seen[code]
+	if original == nil || original.Delivery == nil || original.Witness == nil || !observation.valid() {
+		return nil, errSourceProductLifecycleScope
+	}
 	first, err := sourceTrackedProductFirstHead(code, original)
 	if err != nil {
 		return nil, err
@@ -168,7 +185,7 @@ func prepareSourceTrackedProductRevision(enabled bool, state sourceProductCreati
 		}
 		head = *prior
 	}
-	at, e1 := time.Parse(time.RFC3339Nano, snapshot.GeneratedAt)
+	at, e1 := time.Parse(time.RFC3339Nano, observation.GeneratedAt)
 	before, e2 := time.Parse(time.RFC3339Nano, head.GeneratedAt)
 	firstAt, e3 := time.Parse(time.RFC3339Nano, first.GeneratedAt)
 	if e1 != nil || e2 != nil || e3 != nil || before.Before(firstAt) || !validDiscoveryDigest(head.FactsSHA) ||
@@ -178,21 +195,16 @@ func prepareSourceTrackedProductRevision(enabled bool, state sourceProductCreati
 	if !at.After(before) {
 		return nil, nil
 	}
-	cats := indexFirstCaptureCategories(snapshot.Categories)
-	facts, ok := sourceTrackedProductFacts(row, cats[row.CategoryCode])
-	if !ok {
-		return nil, errSourceProductLifecycleScope
-	}
-	sha := "sha256:" + lifecycleHash([]byte(facts))
-	if sha == head.FactsSHA && row.RecordHash == head.RecordHash {
+	sha := observation.factsSHA()
+	if sha == head.FactsSHA && observation.RecordHash == head.RecordHash {
 		return nil, nil
 	}
 	event := &sourceTrackedProductRevision{
 		Schema: sourceTrackedProductRevisionSchema, Type: "product.updated", Intent: "edit_only", SourceID: state.SourceID, Dataset: state.Dataset, Code: code,
 		Parent:   sourceTrackedProductParent{original.EventID, original.Delivery.EventSHA256},
-		Previous: head, Current: sourceTrackedProductRevisionHead{head.Revision + 1, sha, snapshot.GeneratedAt, snapshot.Source.Revision, row.RecordHash},
-		Capture:    sourceCreationLinkCapture{SnapshotID: snapshot.EventID, SourceRevision: snapshot.Source.Revision, GeneratedAt: snapshot.GeneratedAt},
-		RecordHash: row.RecordHash, FactsJSON: facts,
+		Previous: head, Current: sourceTrackedProductRevisionHead{head.Revision + 1, sha, observation.GeneratedAt, observation.SourceRevision, observation.RecordHash},
+		Capture:    sourceCreationLinkCapture{SnapshotID: observation.SnapshotID, SourceRevision: observation.SourceRevision, GeneratedAt: observation.GeneratedAt},
+		RecordHash: observation.RecordHash, FactsJSON: observation.FactsJSON,
 	}
 	// ID hashes these exact compact JSON bytes with the event ID member empty.
 	// The cached original creation bytes and message ID remain untouched.

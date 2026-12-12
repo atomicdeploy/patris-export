@@ -70,6 +70,8 @@ type sourceProductCreation struct {
 	NativeWitness   *sourceNativeWitness            `json:"native_witness,omitempty"`
 	StreamSequence  uint64                          `json:"stream_sequence,omitempty"`
 	TrackedHead     *sourceTrackedProductStoredHead `json:"tracked_head,omitempty"`
+	TrackedObserved *sourceTrackedObservation       `json:"tracked_observed,omitempty"`
+	TrackedQueued   *sourceTrackedObservation       `json:"tracked_queued,omitempty"`
 }
 
 // Store only the parts not already retained on the creation record itself.
