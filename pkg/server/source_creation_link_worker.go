@@ -2,7 +2,12 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"maps"
+	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/atomicdeploy/patris-export/pkg/appconfig"
@@ -277,8 +282,20 @@ func (outbox *sourceDeliveryOutbox) processNativeWitnessLocked(ctx context.Conte
 		}
 		return rt.status(ctx, cfg, []byte(state.ExactStatusJSON), lifecycleMaxReceiptBytes)
 	})
-	if err != nil || outbox.state.Active != active || outbox.state.DestinationKey != rt.destination ||
-		!positiveSourceCreationWitnessReceipt(code, answer, rt.namespace, packet.Selector, first) {
+	if outbox.state.Active != active || outbox.state.DestinationKey != rt.destination {
+		return outbox.retryDelay(max(1, state.Probes))
+	}
+	if err != nil || !positiveSourceCreationWitnessReceipt(code, answer, rt.namespace, packet.Selector, first) {
+		// Keep the first rejection, not the later expected "unknown"
+		// status. This is diagnostic evidence only. The original reservation,
+		// attempted bytes and read-only recovery remain unchanged.
+		if first || active.FailureCode == "" {
+			old := active.FailureCode
+			active.FailureCode = sourceCreationWitnessFailure(first, code, answer, err)
+			if outbox.persistLocked() != nil {
+				active.FailureCode = old
+			}
+		}
 		return outbox.retryDelay(max(1, state.Probes))
 	}
 	committed := state
@@ -288,7 +305,52 @@ func (outbox *sourceDeliveryOutbox) processNativeWitnessLocked(ctx context.Conte
 	if err := journal.replaceLifecycleRecord(item.ProductCode, &confirmed); err != nil {
 		return outbox.retryDelay(1)
 	}
+	if strings.HasPrefix(active.FailureCode, "witness_offer_") || strings.HasPrefix(active.FailureCode, "witness_probe_") {
+		old := active.FailureCode
+		active.FailureCode = ""
+		if outbox.persistLocked() != nil {
+			active.FailureCode = old
+		}
+	}
 	return 0
+}
+
+func sourceCreationWitnessFailure(first bool, status int, answer []byte, err error) string {
+	stage := "witness_probe_"
+	if first {
+		stage = "witness_offer_"
+	}
+	code := "receipt_mismatch"
+	if err != nil {
+		code = "transport_unavailable"
+		var classified interface{ SafeTransportFailure() (string, bool) }
+		if errors.As(err, &classified) {
+			value, _ := classified.SafeTransportFailure()
+			code = closedWitnessFailureCode(value, code)
+		}
+	} else if status != http.StatusOK {
+		code = "http_" + strconv.Itoa(status)
+		var body struct {
+			Code string `json:"code"`
+		}
+		if len(answer) <= lifecycleMaxReceiptBytes && json.Unmarshal(answer, &body) == nil {
+			code = closedWitnessFailureCode(body.Code, code)
+		}
+	}
+	return safeOutboxFailureCode(stage+code, stage+"unclassified")
+}
+
+func closedWitnessFailureCode(code, fallback string) string {
+	if strings.HasPrefix(code, "digitalogic_patris_creation_link_") || strings.HasPrefix(code, "digitalogic_product_sync_") ||
+		strings.HasPrefix(code, "digitalogic_pricing_") {
+		return safeOutboxFailureCode(code, fallback)
+	}
+	switch code {
+	case "closed", "request_cancelled", "invalid_envelope", "invalid_request", "invalid_configuration", "subprotocol_mismatch",
+		"connection_failed", "request_failed", "response_failed", "response_mismatch", "response_data_missing", "receiver_rejected":
+		return code
+	}
+	return fallback
 }
 
 func (outbox *sourceDeliveryOutbox) protectedExchangeLocked(exchange func() ([]byte, int, error)) ([]byte, int, error) {

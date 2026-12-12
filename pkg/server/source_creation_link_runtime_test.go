@@ -325,12 +325,18 @@ func TestProtectedCreationLinkRestUnknownOnlyReadsAcrossRestart(t *testing.T) {
 	if pending, _ := o.processOnce(); !pending || counts() != [4]int{1, 0, 0, 0} {
 		t.Fatal("first write was not restricted to witness custody")
 	}
+	if got := o.state.Active.FailureCode; got != "witness_offer_http_503" {
+		t.Fatalf("initial rejection did not survive as a bounded diagnostic: %q", got)
+	}
 	mu.Lock()
 	anchor = o.productCreations.state.CatalogAnchors[packet.CatalogInputBodySHA256]
 	mu.Unlock()
 	o = open()
 	for i := 0; i < 3; i++ {
 		o.processOnce() // witness missing, then committed, then one catalog write
+		if i == 0 && o.state.Active.FailureCode != "witness_offer_http_503" {
+			t.Fatal("generic absence status replaced the retained initial rejection")
+		}
 		clock = clock.Add(sourceDeliveryRetryMaximum)
 	}
 	if counts() != [4]int{1, 1, 2, 0} || !o.state.Active.OutcomeUnknown {
@@ -401,10 +407,23 @@ func TestProtectedCreationLinkCommandUnknownNeverFallsBackToWrite(t *testing.T) 
 	rt.client = receiver.Client()
 	raw, _ := json.MarshalIndent(baseline, "", "  ")
 	raw = append(raw, '\n')
-	if _, _, err := rt.write(context.Background(), cfg, raw, 1024); err == nil || socket.received != string(raw) || requests.Load() != 0 {
+	if _, _, err := rt.write(context.Background(), cfg, raw, 1024); err == nil || socket.received != string(raw) || requests.Load() != 0 ||
+		sourceCreationWitnessFailure(true, 0, nil, err) != "witness_offer_response_failed" {
 		t.Fatal("unconfirmed command changed raw bytes or fell back to an HTTP write")
 	}
 	if _, status, err := rt.status(context.Background(), cfg, raw, 1024); err != nil || status != http.StatusNotFound || requests.Load() != 1 {
 		t.Fatal("status did not stay on the original authenticated read path")
+	}
+}
+
+func TestSourceCreationWitnessFailureNeverUsesGenericResponseText(t *testing.T) {
+	for _, answer := range []string{`{"code":"private_label_should_not_escape","message":"private text"}`, `{"code":"digitalogic_patris_creation_link_bad raw text","message":"private"}`} {
+		if got := sourceCreationWitnessFailure(false, 503, []byte(answer), nil); got != "witness_probe_http_503" {
+			t.Fatalf("uncertified response data changed the diagnostic: %q", got)
+		}
+	}
+	got := sourceCreationWitnessFailure(true, 503, []byte(`{"code":"digitalogic_patris_creation_link_floor_conflict","message":"private"}`), nil)
+	if got != "witness_offer_digitalogic_patris_creation_link_floor_conflict" {
+		t.Fatalf("expected bounded authoritative code: %q", got)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"github.com/atomicdeploy/patris-export/pkg/appconfig"
 	"github.com/atomicdeploy/patris-export/pkg/canonical"
 	"github.com/atomicdeploy/patris-export/pkg/pricingcatalog"
+	"github.com/atomicdeploy/patris-export/pkg/pricingtransport"
 	"github.com/atomicdeploy/patris-export/pkg/updateout"
 )
 
@@ -133,7 +135,18 @@ func (rt *protectedCreationLinkRuntime) write(ctx context.Context, cfg appconfig
 			return nil, 0, errSourceDeliveryReceiptProbe
 		}
 		data, err := client.Receive(ctx, raw)
-		if err != nil || !json.Valid(data) || len(data) > replyLimit {
+		if err != nil {
+			// The actual command client only exposes its closed remote code,
+			// never its message, URL or unbounded response. Preserve it for
+			// the durable delivery diagnostic without authorizing any retry.
+			var classified interface{ SafeTransportFailure() (string, bool) }
+			if errors.As(err, &classified) {
+				value, unknown := classified.SafeTransportFailure()
+				return nil, 0, &pricingtransport.Error{Code: closedWitnessFailureCode(value, "transport_unavailable"), OutcomeUnknown: unknown}
+			}
+			return nil, 0, errSourceDeliveryReceiptProbe
+		}
+		if !json.Valid(data) || len(data) > replyLimit {
 			return nil, 0, errSourceDeliveryReceiptProbe
 		}
 		response, err := json.Marshal(struct {
