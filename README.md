@@ -496,6 +496,10 @@ unsupported; durable catalog delivery uses `serve` with a local database.
 #### `info [database-file]`
 Display information about a Paradox database file (fields, record count, etc.)
 
+#### `backup`
+
+Capture separate Patris project and `backup_p` revisions, review file changes, transfer backups with resume, and restore an exact revision. See [Patris filesystem backups](docs/BACKUP.md).
+
 #### `company [company.inf]`
 Parse and display company information from company.inf file.
 
