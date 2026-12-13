@@ -74,3 +74,36 @@ offers, disable only `stream_native_orders`; to stop local observation,
 remove both local enrollment fields as well, retaining the current journal
 and all post-cut product records. Do not start an old binary or restore a
 stale journal.
+
+## Independent Zan PDF readiness
+
+The same native `FileWatcher` can optionally watch one protected, absolute,
+non-recursive folder for PDFs. Set both `native_invoice_pdf_directory`
+and `native_invoice_pdf_scope_sha256`; the latter hashes
+`patris-zan-pdf-folder\0` followed by the lowercase canonical local folder
+with forward slashes. Both are off by default. A missing or unreadable
+folder/spool reports scoped status and does not stop the catalog watcher.
+
+The initial stable folder baseline is silent. New names first observed
+after that floor qualify only on an exclusive-with-respect-to-writers
+stable read on Windows, a closed PDF container, a new exact content hash,
+and protected storage. Renamed copies, prior names, old timestamps and
+already-known digests do not produce a new event. Uncertain active writers
+are retried by the existing watcher, not a second scheduled scanner. The
+Windows reader can hash a stable hard-linked file to suppress historical
+or linked copies without treating those links as ready artifacts. A new
+artifact and the protected stored copy require unambiguous single-link
+custody. One archived alias does not hold up the whole folder baseline. The
+Windows spool inherits only the actual producer SID and SYSTEM from a
+protected ACL. Source data is not overwritten or printed.
+
+`patris.invoice.pdf.ready` seals source, folder-scope digest, exact PDF
+SHA-256, byte length, immutable event ID and UTC observation time. No
+filename, path, customer, order identity, financial data, PDF bytes or
+destination is published by this signal. The PDF bytes remain local in the
+protected content-addressed spool and are rehashed after placement. The
+V4 capture member records evidence only after that proof. A later
+authorized, matching receiver can wake the existing investigation path;
+no sender, new subscription, n8n action or expiry change is enabled by
+local readiness. Never treat this event as proof of the invoice identity,
+latest native revision, official PDF, or recipient delivery.

@@ -3710,6 +3710,10 @@ func (s *Server) StartWatching(debounceDuration time.Duration) error {
 	if err != nil {
 		s.sourceDeliveryOutbox.setNativeOrderWatchState("setup_refused")
 	}
+	nativePDFStartup, err := s.registerNativeInvoicePDFWatch(fw, debounceDuration)
+	if err != nil {
+		s.sourceDeliveryOutbox.setNativeInvoicePDFWatchState("setup_refused")
+	}
 	if !s.installSourceWatcher(fw) {
 		_ = fw.Close()
 		return fmt.Errorf("source watcher is already running")
@@ -3733,6 +3737,11 @@ func (s *Server) StartWatching(debounceDuration time.Duration) error {
 		// reason, owns eligibility when this is a restart.
 		if err := fw.Trigger(nativeOrdersStartup, watcher.EventStartup); err != nil {
 			s.sourceDeliveryOutbox.setNativeOrderWatchState("setup_refused")
+		}
+	}
+	if nativePDFStartup != "" {
+		if err := fw.Trigger(nativePDFStartup, watcher.EventStartup); err != nil {
+			s.sourceDeliveryOutbox.setNativeInvoicePDFWatchState("setup_refused")
 		}
 	}
 	return nil

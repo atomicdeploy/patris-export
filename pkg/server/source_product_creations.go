@@ -59,6 +59,7 @@ type sourceProductCreationsState struct {
 	StockReorder      *sourceStockReorderState            `json:"stock_reorder,omitempty"`
 	NativeOrders      *nativePatrisOrderState             `json:"native_orders,omitempty"`
 	NativeOrderStream *nativePatrisOrderStreamState       `json:"native_order_stream,omitempty"`
+	NativeInvoicePDFs *nativeInvoicePDFState              `json:"native_invoice_pdfs,omitempty"`
 	// First native-proof input from which the local-only Patris projection
 	// was qualified. This is not a new receiver receipt or a Woo marker.
 	LocalPatrisInput *sourceDeliveryContractIdentity `json:"local_patris_input,omitempty"`
@@ -304,6 +305,9 @@ func validSourceProductCreations(state sourceProductCreationsState) bool {
 		return false
 	}
 	if state.NativeOrders != nil && (!creationLink || state.Stream == nil || !state.NativeOrders.valid(state.SourceID)) {
+		return false
+	}
+	if state.NativeInvoicePDFs != nil && (!creationLink || state.Stream == nil || !state.NativeInvoicePDFs.valid(state.SourceID)) {
 		return false
 	}
 	for code, event := range state.Seen {

@@ -64,6 +64,7 @@ type FileWatcher struct {
 	debounce        map[string]time.Duration
 	watchedDirs     map[string]int
 	pathDirs        map[string]string
+	directorySuffix map[string]string
 	timers          map[string]debounceTimer
 	timerSeq        uint64
 	registrations   map[string]uint64
@@ -110,15 +111,25 @@ func (fw *FileWatcher) WatchEvents(path string, callback func(Event) error, debo
 	if callback == nil {
 		return errors.New("watch event callback is required")
 	}
-	return fw.watchLocal(path, nil, callback, debounceDuration)
+	return fw.watchLocal(path, nil, callback, debounceDuration, "")
+}
+
+// WatchDirectoryEvents gives the existing durable callback queue direct
+// non-recursive notifications for an explicitly selected file extension.
+// The callback owns content stability, deduplication and recovery scans.
+func (fw *FileWatcher) WatchDirectoryEvents(path, suffix string, callback func(Event) error, debounceDuration time.Duration) error {
+	if callback == nil || suffix == "" || filepath.Ext("x"+suffix) != suffix || strings.ContainsAny(suffix, "/\\") {
+		return errors.New("directory watch requires an exact local extension and event callback")
+	}
+	return fw.watchLocal(path, nil, callback, debounceDuration, strings.ToLower(suffix))
 }
 
 // Watch starts watching a local file with a configurable debounce duration.
 func (fw *FileWatcher) Watch(path string, callback func(string), debounceDuration time.Duration) error {
-	return fw.watchLocal(path, callback, nil, debounceDuration)
+	return fw.watchLocal(path, callback, nil, debounceDuration, "")
 }
 
-func (fw *FileWatcher) watchLocal(path string, callback func(string), eventCallback func(Event) error, debounceDuration time.Duration) error {
+func (fw *FileWatcher) watchLocal(path string, callback func(string), eventCallback func(Event) error, debounceDuration time.Duration, suffix string) error {
 	if filecopy.IsURL(path) {
 		return fmt.Errorf("event-driven watch requires a local file path")
 	}
@@ -133,12 +144,20 @@ func (fw *FileWatcher) watchLocal(path string, callback func(string), eventCallb
 		return err
 	}
 
-	hash, err := fw.getFileHash(absPath)
-	if err != nil {
-		return fmt.Errorf("failed to get initial hash: %w", err)
-	}
-
 	dir := filepath.Dir(absPath)
+	var hash string
+	if suffix == "" {
+		hash, err = fw.getFileHash(absPath)
+		if err != nil {
+			return fmt.Errorf("failed to get initial hash: %w", err)
+		}
+	} else {
+		info, err := os.Lstat(absPath)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("directory watch root is unavailable or not a direct directory")
+		}
+		dir = absPath
+	}
 	if fw.watchedDirs[dir] == 0 {
 		if err := fw.watcher.Add(dir); err != nil {
 			return fmt.Errorf("failed to watch directory: %w", err)
@@ -153,6 +172,12 @@ func (fw *FileWatcher) watchLocal(path string, callback func(string), eventCallb
 	}
 	fw.debounce[absPath] = debounceDuration
 	fw.pathDirs[absPath] = dir
+	if suffix != "" {
+		if fw.directorySuffix == nil {
+			fw.directorySuffix = make(map[string]string)
+		}
+		fw.directorySuffix[absPath] = suffix
+	}
 	fw.registrations[absPath] = fw.registrationSeq
 	fw.watchedDirs[dir]++
 
@@ -251,7 +276,10 @@ func (fw *FileWatcher) queueRelatedFileChange(changedPath string) {
 	fw.mu.RLock()
 	paths := make([]string, 0, len(fw.registrations))
 	for path := range fw.registrations {
-		if relatedSourcePath(path, changedPath) {
+		suffix := fw.directorySuffix[path]
+		if (suffix != "" && (strings.EqualFold(path, changedPath) ||
+			(strings.EqualFold(path, filepath.Dir(changedPath)) && strings.EqualFold(filepath.Ext(changedPath), suffix)))) ||
+			(suffix == "" && relatedSourcePath(path, changedPath)) {
 			paths = append(paths, path)
 		}
 	}
@@ -438,7 +466,14 @@ func (fw *FileWatcher) processFileEvent(path string, registrationGeneration uint
 	if event.ObservedAt.IsZero() {
 		event.ObservedAt = time.Now().UTC()
 	}
-	newHash, err := fw.hashForPath(path)
+	fw.mu.RLock()
+	directory := fw.directorySuffix[path] != ""
+	fw.mu.RUnlock()
+	var newHash string
+	var err error
+	if !directory {
+		newHash, err = fw.hashForPath(path)
+	}
 	if err != nil {
 		if filecopy.IsURL(path) {
 			log.Printf("⚠️  Failed to get remote source hash")
@@ -478,7 +513,7 @@ func (fw *FileWatcher) claimEventCallback(path string, registrationGeneration ui
 	if !fw.inFlight[path] {
 		return nil, false, false
 	}
-	if event.Reason == EventChange && !event.Retry && fw.fileHashes[path] == newHash {
+	if fw.directorySuffix[path] == "" && event.Reason == EventChange && !event.Retry && fw.fileHashes[path] == newHash {
 		return nil, false, true
 	}
 	return callback, true, false
@@ -718,6 +753,7 @@ func (fw *FileWatcher) Unwatch(path string) error {
 	delete(fw.pendingEvents, key)
 	delete(fw.debounce, key)
 	delete(fw.registrations, key)
+	delete(fw.directorySuffix, key)
 	dir := fw.pathDirs[key]
 	delete(fw.pathDirs, key)
 
