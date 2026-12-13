@@ -32,7 +32,7 @@ type nativePatrisOrderDocument struct {
 
 type nativePatrisOrderCandidate struct {
 	Document      nativePatrisOrderDocument
-	NativeType    string // independently qualified: 1 sale, -1 retired, 19 preinvoice
+	NativeType    string // independently qualified: 1 sale, -1 retired, 19 preinvoice, hold
 	FirstRecord   uint64
 	LastRecord    uint64
 	Revision      string // exact revision of the qualified active native rows
@@ -125,7 +125,7 @@ func (candidate nativePatrisOrderCandidate) valid(high uint64) bool {
 		return candidate.Document.FormalID == "" || candidate.Document.FormalID == "0"
 	case "1":
 		return candidate.Document.valid() && validDiscoveryDigest(candidate.Revision)
-	case "-1":
+	case "-1", "hold":
 		return candidate.Document.valid()
 	default:
 		return false
@@ -143,7 +143,7 @@ func (orders *nativePatrisOrderState) valid(source string) bool {
 			return false
 		}
 		switch entry.Reason {
-		case "baseline", "historical", "correction":
+		case "baseline", "historical", "correction", "authority_hold":
 			if entry.Raw != "" || entry.RawSHA != "" {
 				return false
 			}
@@ -220,13 +220,15 @@ func (outbox *sourceDeliveryOutbox) recordNativePatrisOrders(approved nativePatr
 		}
 		seenThisRead[key] = true
 		if old, ok := next.Seen[key]; ok {
-			if old.nativePatrisOrderDocument != doc.Document {
+			if old.nativePatrisOrderDocument != doc.Document && old.Reason != "authority_hold" && doc.NativeType != "hold" {
 				return 0, errNativePatrisOrderCustody
 			}
 			continue
 		}
 		entry := nativePatrisOrderEntry{nativePatrisOrderDocument: doc.Document}
 		switch {
+		case doc.NativeType == "hold":
+			entry.Reason = "authority_hold"
 		case baseline:
 			entry.Reason = "baseline"
 		case doc.NativeType != "1" || doc.HasCorrection:

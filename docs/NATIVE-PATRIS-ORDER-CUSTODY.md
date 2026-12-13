@@ -32,11 +32,26 @@ reset the baseline. Event identity is stable across revisions, separate
 from the exact captured event JSON and hash. The capture clock means
 observation time, not an inferred native issue timestamp.
 
-This source change wires neither the production native reader nor an order
-WebSocket capability. It does not deliver a frame, reserve an ordinal,
-open a subscriber, enable product config, start a new worker, alter the
-trial, send Telegram, or write a Woo association. A future guarded opt-in
-must provide the complete native reader, site-owned same-book enrollment,
-prepared receiver and existing cursor/ACK family. A V4 reader without
-`native_orders` support cannot read a journal containing order custody;
-do not roll back to one or drop the field after first durable use.
+The existing OS watcher can register the `wraz.db` sibling of the currently
+selected local `kala.db`. It never discovers or scans other books. This
+provider has no effect unless the protected lifecycle config explicitly sets
+both `native_order_book_sha256` and `native_order_fiscal_year`. The book
+digest is SHA-256 over `patris-native-order-book\0` followed by the lowercase
+canonical absolute book directory with forward slashes. The fiscal year
+must be the qualified four-digit native Jalali year. Registration and
+reading an enabled but temporarily failing order source never take the
+product watcher down; those failures surface in the existing bounded
+`native_order_capture` status. The native reader uses a bounded existing
+coherent local copy. Wraz fields are allowlisted; unsupported document types
+do not enter this source, and definite invalid candidate groups are held.
+The catalog-only config has no default order source.
+
+No order WebSocket capability is wired by this change. It does not deliver
+a frame, reserve an ordinal, open a subscriber, start a new worker, alter
+the trial, send Telegram or write a Woo association. A later matched
+receiver must admit and ACK exact order evidence independent of attachment
+availability before the same cursor can carry orders. A V4 reader without
+`native_orders` support cannot read a journal containing order custody.
+For recovery after enrollment, use the same compatible reader with the two
+enrollment fields omitted, retaining the current journal and all post-cut
+product records. Do not start an old binary or restore a stale journal.

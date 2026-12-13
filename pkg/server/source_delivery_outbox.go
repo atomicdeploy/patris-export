@@ -86,6 +86,7 @@ type sourceDeliveryOutbox struct {
 	streamConnected         bool
 	streamCloseHistory      sourceCreationStreamCloseHistory
 	stockReorderUnavailable bool
+	nativeOrderWatchState   string
 }
 
 func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox, error) {
@@ -871,6 +872,22 @@ func (outbox *sourceDeliveryOutbox) status() map[string]interface{} {
 	}
 	if latest := outbox.state.Latest; latest != nil {
 		result["coalesced_latest"] = sourceDeliveryStatusEntry(latest)
+	}
+	if outbox.nativeOrderWatchState != "" {
+		order := map[string]interface{}{"state": outbox.nativeOrderWatchState, "baseline_seeded": false, "captured_count": 0, "authority_hold_count": 0}
+		if j := outbox.productCreations; j != nil && j.state.NativeOrders != nil {
+			count, held := 0, 0
+			for _, entry := range j.state.NativeOrders.Seen {
+				if entry.Reason == "captured" {
+					count++
+				}
+				if entry.Reason == "authority_hold" {
+					held++
+				}
+			}
+			order["baseline_seeded"], order["captured_count"], order["authority_hold_count"] = true, count, held
+		}
+		result["native_order_capture"] = order
 	}
 	if outbox.streamWake != nil {
 		if closes := outbox.streamCloseHistory.snapshot(); len(closes) != 0 {

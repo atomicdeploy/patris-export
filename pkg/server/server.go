@@ -3706,6 +3706,10 @@ func (s *Server) StartWatching(debounceDuration time.Duration) error {
 		_ = fw.Close()
 		return fmt.Errorf("failed to watch file: %w", err)
 	}
+	nativeOrdersStartup, err := s.registerNativePatrisOrderWatch(fw, dbPath, debounceDuration)
+	if err != nil {
+		s.sourceDeliveryOutbox.setNativeOrderWatchState("setup_refused")
+	}
 	if !s.installSourceWatcher(fw) {
 		_ = fw.Close()
 		return fmt.Errorf("source watcher is already running")
@@ -3723,6 +3727,13 @@ func (s *Server) StartWatching(debounceDuration time.Duration) error {
 		s.removeSourceWatcher(fw)
 		_ = fw.Close()
 		return fmt.Errorf("failed to queue startup catch-up: %w", err)
+	}
+	if nativeOrdersStartup != "" {
+		// Start this separately. An already-persisted floor, not the event
+		// reason, owns eligibility when this is a restart.
+		if err := fw.Trigger(nativeOrdersStartup, watcher.EventStartup); err != nil {
+			s.sourceDeliveryOutbox.setNativeOrderWatchState("setup_refused")
+		}
 	}
 	return nil
 }
