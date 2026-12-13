@@ -2439,6 +2439,77 @@ func TestExcelPricingDurableEventsReplaysLatestAndSurvivesJobPrune(t *testing.T)
 	}
 }
 
+func TestExcelPricingDurableEventsFlushCompleteFramesBeforeWinHTTPPadding(t *testing.T) {
+	server := newDormantSnapshotImplementationTestServer(t, "http://127.0.0.1:1/wp-json/digitalogic/patris/product-sync")
+	registerExcelPricingDurableEventsRouteForTest(server)
+	token := openExcelPricingSession(t, server)
+	store := server.excelPricing.snapshots
+	store.mu.Lock()
+	first := store.publishChangeLocked(excelPricingStateChangeEvent{Kind: "catalog_changed", Reason: "first", Stale: true})
+	second := store.publishChangeLocked(excelPricingStateChangeEvent{Kind: "pricing_state_changed", Reason: "second", Stale: true})
+	store.mu.Unlock()
+
+	loopback := httptest.NewServer(server.router)
+	defer loopback.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, loopback.URL+"/api/pricing-sync/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set(excelPricingClientHeader, excelPricingClientID)
+	request.Header.Set(excelPricingCSRFHeader, token)
+	request.Header.Set("Accept", "text/event-stream")
+	request.Header.Set("Last-Event-ID", "0") // receive both events in the same replay batch
+	response, err := loopback.Client().Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("durable stream status=%d", response.StatusCode)
+	}
+	scanner := bufio.NewScanner(response.Body)
+	line := func(want string) {
+		t.Helper()
+		if !scanner.Scan() {
+			t.Fatalf("missing SSE line before EOF: %v", scanner.Err())
+		}
+		if got := scanner.Text(); got != want {
+			if len(got) > 80 {
+				got = got[:80]
+			}
+			t.Fatalf("wire line %q, want prefix of %q (wanted bytes=%d)", got, want[:min(80, len(want))], len(want))
+		}
+	}
+	expectBatch := func(sequences []uint64, kinds, reasons []string) {
+		t.Helper()
+		for i, seq := range sequences {
+			line("id: " + strconv.FormatUint(seq, 10))
+			line("event: " + kinds[i])
+			if !scanner.Scan() || !strings.HasPrefix(scanner.Text(), "data: ") {
+				t.Fatal("semantic event did not contain its original data line")
+			}
+			var data excelPricingSnapshotEventEnvelope
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(scanner.Text(), "data: ")), &data); err != nil ||
+				data.Sequence != seq || data.Kind != kinds[i] || data.Schema != excelPricingSnapshotEventSchema ||
+				data.Change == nil || data.Change.Reason != reasons[i] {
+				t.Fatalf("semantic event identity changed: %+v (%v)", data, err)
+			}
+			line("")
+		}
+		line(": " + strings.Repeat(" ", 24<<10))
+		line("")
+	}
+	line("retry: " + strconv.Itoa(excelPricingSnapshotRetryAfterMS))
+	line("")
+	expectBatch([]uint64{first, second}, []string{"catalog_changed", "pricing_state_changed"}, []string{"first", "second"})
+	store.mu.Lock()
+	third := store.publishChangeLocked(excelPricingStateChangeEvent{Kind: "source_changed", Reason: "live", Stale: true})
+	store.mu.Unlock()
+	expectBatch([]uint64{third}, []string{"source_changed"}, []string{"live"})
+}
+
 func TestExcelPricingDurableEventsDisconnectNeverCancelsSnapshotJob(t *testing.T) {
 	source := excelPricingStateSourceForTest()
 	started := make(chan struct{})
