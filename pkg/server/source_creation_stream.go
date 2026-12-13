@@ -53,7 +53,8 @@ func protectedCreationStreamConfig(cfg appconfig.Config) (*sourceCreationStreamC
 	if !lifecycleStreamEnabled(delivery) {
 		if lifecycleStreamTelegramRequested(delivery) || (delivery.LifecycleStream != nil &&
 			(delivery.LifecycleStream.TrackUpdates || delivery.LifecycleStream.TrackWooEvidence || delivery.LifecycleStream.StageTrackedWoo || delivery.LifecycleStream.TrackStockReorder ||
-				delivery.LifecycleStream.NativeOrderBookSHA != "" || delivery.LifecycleStream.NativeOrderFiscalYear != "" || delivery.LifecycleStream.StreamNativeOrders)) {
+				delivery.LifecycleStream.NativeOrderBookSHA != "" || delivery.LifecycleStream.NativeOrderFiscalYear != "" || delivery.LifecycleStream.StreamNativeOrders ||
+				delivery.LifecycleStream.NativeInvoicePDFDirectory != "" || delivery.LifecycleStream.NativeInvoicePDFScopeSHA != "")) {
 			return nil, errSourceProductLifecycleScope
 		}
 		return nil, nil
@@ -61,6 +62,9 @@ func protectedCreationStreamConfig(cfg appconfig.Config) (*sourceCreationStreamC
 	stream := delivery.LifecycleStream
 	orderScope, orderEnrolled, err := nativePatrisOrderEnrollment(stream)
 	if err != nil || (stream.StreamNativeOrders && !orderEnrolled) {
+		return nil, errSourceProductLifecycleScope
+	}
+	if _, _, err := nativePDFEnrollment(stream); err != nil {
 		return nil, errSourceProductLifecycleScope
 	}
 	if !creationLinkEnabled(delivery) || (stream.TrackUpdates && !stream.NotifyTelegram) ||

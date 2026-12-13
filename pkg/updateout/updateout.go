@@ -64,17 +64,19 @@ type CreationLinkBaseline struct {
 // V4 product-creation journal. TokenEnv is a dedicated server-local credential
 // reference, not a catalog, broker, provider or owner-read credential.
 type LifecycleStreamConfig struct {
-	Enabled               bool   `json:"enabled" yaml:"enabled" toml:"enabled"`
-	ConsumerID            string `json:"consumer_id" yaml:"consumer_id" toml:"consumer_id"`
-	TokenEnv              string `json:"token_env" yaml:"token_env" toml:"token_env"`
-	NotifyTelegram        bool   `json:"notify_telegram,omitempty" yaml:"notify_telegram,omitempty" toml:"notify_telegram,omitempty"`
-	TrackUpdates          bool   `json:"track_updates,omitempty" yaml:"track_updates,omitempty" toml:"track_updates,omitempty"`
-	TrackWooEvidence      bool   `json:"track_woo_evidence,omitempty" yaml:"track_woo_evidence,omitempty" toml:"track_woo_evidence,omitempty"`
-	StageTrackedWoo       bool   `json:"stage_tracked_woo,omitempty" yaml:"stage_tracked_woo,omitempty" toml:"stage_tracked_woo,omitempty"`
-	TrackStockReorder     bool   `json:"track_stock_reorder,omitempty" yaml:"track_stock_reorder,omitempty" toml:"track_stock_reorder,omitempty"`
-	StreamNativeOrders    bool   `json:"stream_native_orders,omitempty" yaml:"stream_native_orders,omitempty" toml:"stream_native_orders,omitempty"`
-	NativeOrderBookSHA    string `json:"native_order_book_sha256,omitempty" yaml:"native_order_book_sha256,omitempty" toml:"native_order_book_sha256,omitempty"`
-	NativeOrderFiscalYear string `json:"native_order_fiscal_year,omitempty" yaml:"native_order_fiscal_year,omitempty" toml:"native_order_fiscal_year,omitempty"`
+	Enabled                   bool   `json:"enabled" yaml:"enabled" toml:"enabled"`
+	ConsumerID                string `json:"consumer_id" yaml:"consumer_id" toml:"consumer_id"`
+	TokenEnv                  string `json:"token_env" yaml:"token_env" toml:"token_env"`
+	NotifyTelegram            bool   `json:"notify_telegram,omitempty" yaml:"notify_telegram,omitempty" toml:"notify_telegram,omitempty"`
+	TrackUpdates              bool   `json:"track_updates,omitempty" yaml:"track_updates,omitempty" toml:"track_updates,omitempty"`
+	TrackWooEvidence          bool   `json:"track_woo_evidence,omitempty" yaml:"track_woo_evidence,omitempty" toml:"track_woo_evidence,omitempty"`
+	StageTrackedWoo           bool   `json:"stage_tracked_woo,omitempty" yaml:"stage_tracked_woo,omitempty" toml:"stage_tracked_woo,omitempty"`
+	TrackStockReorder         bool   `json:"track_stock_reorder,omitempty" yaml:"track_stock_reorder,omitempty" toml:"track_stock_reorder,omitempty"`
+	StreamNativeOrders        bool   `json:"stream_native_orders,omitempty" yaml:"stream_native_orders,omitempty" toml:"stream_native_orders,omitempty"`
+	NativeInvoicePDFDirectory string `json:"native_invoice_pdf_directory,omitempty" yaml:"native_invoice_pdf_directory,omitempty" toml:"native_invoice_pdf_directory,omitempty"`
+	NativeInvoicePDFScopeSHA  string `json:"native_invoice_pdf_scope_sha256,omitempty" yaml:"native_invoice_pdf_scope_sha256,omitempty" toml:"native_invoice_pdf_scope_sha256,omitempty"`
+	NativeOrderBookSHA        string `json:"native_order_book_sha256,omitempty" yaml:"native_order_book_sha256,omitempty" toml:"native_order_book_sha256,omitempty"`
+	NativeOrderFiscalYear     string `json:"native_order_fiscal_year,omitempty" yaml:"native_order_fiscal_year,omitempty" toml:"native_order_fiscal_year,omitempty"`
 }
 
 // ProductSyncSecretHeader is the single reserved machine-credential header

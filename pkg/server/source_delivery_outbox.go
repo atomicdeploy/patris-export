@@ -72,21 +72,22 @@ type sourceDeliveryOutbox struct {
 	// deliveredDestinationKey is process-local on purpose. After a restart an
 	// empty outbox cannot prove which receiver baseline exists, so the first
 	// observed update is safely promoted to a full snapshot again.
-	deliveredDestinationKey string
-	wake                    chan struct{}
-	now                     func() time.Time
-	retryBase               time.Duration
-	deliver                 func(appconfig.Config, updateout.Event, time.Time, time.Time) (updateout.DeliveryResult, string, error)
-	probe                   func(context.Context, appconfig.Config, *canonical.Envelope) (sourceDeliveryReceiptProbe, error)
-	productCreations        *sourceProductCreations
-	lifecycleWake           chan struct{}
-	lifecycleInFlight       bool
-	protectedInFlight       bool
-	streamWake              chan struct{}
-	streamConnected         bool
-	streamCloseHistory      sourceCreationStreamCloseHistory
-	stockReorderUnavailable bool
-	nativeOrderWatchState   string
+	deliveredDestinationKey    string
+	wake                       chan struct{}
+	now                        func() time.Time
+	retryBase                  time.Duration
+	deliver                    func(appconfig.Config, updateout.Event, time.Time, time.Time) (updateout.DeliveryResult, string, error)
+	probe                      func(context.Context, appconfig.Config, *canonical.Envelope) (sourceDeliveryReceiptProbe, error)
+	productCreations           *sourceProductCreations
+	lifecycleWake              chan struct{}
+	lifecycleInFlight          bool
+	protectedInFlight          bool
+	streamWake                 chan struct{}
+	streamConnected            bool
+	streamCloseHistory         sourceCreationStreamCloseHistory
+	stockReorderUnavailable    bool
+	nativeOrderWatchState      string
+	nativeInvoicePDFWatchState string
 }
 
 func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox, error) {
@@ -109,7 +110,8 @@ func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox
 		}
 		if lifecycleStreamEnabled(cfg.SendUpdates) || lifecycleStreamTelegramRequested(cfg.SendUpdates) ||
 			(cfg.SendUpdates.LifecycleStream != nil && (cfg.SendUpdates.LifecycleStream.TrackWooEvidence || cfg.SendUpdates.LifecycleStream.StageTrackedWoo ||
-				cfg.SendUpdates.LifecycleStream.TrackStockReorder || cfg.SendUpdates.LifecycleStream.StreamNativeOrders)) {
+				cfg.SendUpdates.LifecycleStream.TrackStockReorder || cfg.SendUpdates.LifecycleStream.StreamNativeOrders ||
+				cfg.SendUpdates.LifecycleStream.NativeInvoicePDFDirectory != "" || cfg.SendUpdates.LifecycleStream.NativeInvoicePDFScopeSHA != "")) {
 			return nil, errSourceProductLifecycleScope
 		}
 	}
@@ -888,6 +890,19 @@ func (outbox *sourceDeliveryOutbox) status() map[string]interface{} {
 			order["baseline_seeded"], order["captured_count"], order["authority_hold_count"] = true, count, held
 		}
 		result["native_order_capture"] = order
+	}
+	if outbox.nativeInvoicePDFWatchState != "" {
+		pdf := map[string]interface{}{"state": outbox.nativeInvoicePDFWatchState, "baseline_seeded": false, "ready_count": 0}
+		if j := outbox.productCreations; j != nil && j.state.NativeInvoicePDFs != nil {
+			count := 0
+			for _, raw := range j.state.NativeInvoicePDFs.Digests {
+				if raw != "" {
+					count++
+				}
+			}
+			pdf["baseline_seeded"], pdf["ready_count"] = true, count
+		}
+		result["native_invoice_pdf_capture"] = pdf
 	}
 	if outbox.streamWake != nil {
 		if closes := outbox.streamCloseHistory.snapshot(); len(closes) != 0 {
