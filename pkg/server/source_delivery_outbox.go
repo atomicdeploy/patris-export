@@ -84,6 +84,7 @@ type sourceDeliveryOutbox struct {
 	protectedInFlight       bool
 	streamWake              chan struct{}
 	streamConnected         bool
+	streamCloseHistory      sourceCreationStreamCloseHistory
 	stockReorderUnavailable bool
 }
 
@@ -870,6 +871,11 @@ func (outbox *sourceDeliveryOutbox) status() map[string]interface{} {
 	}
 	if latest := outbox.state.Latest; latest != nil {
 		result["coalesced_latest"] = sourceDeliveryStatusEntry(latest)
+	}
+	if outbox.streamWake != nil {
+		if closes := outbox.streamCloseHistory.snapshot(); len(closes) != 0 {
+			result["lifecycle_stream_recent_closes"] = closes
+		}
 	}
 	if j := outbox.productCreations; stageTrackedWooOn(j) {
 		phase := ""
