@@ -90,6 +90,10 @@ stable read on Windows, a closed PDF container, a new exact content hash,
 and protected storage. Renamed copies, prior names, old timestamps and
 already-known digests do not produce a new event. Uncertain active writers
 are retried by the existing watcher, not a second scheduled scanner. The
+Windows reader can hash a stable hard-linked file to suppress historical
+or linked copies without treating those links as ready artifacts. A new
+artifact and the protected stored copy require unambiguous single-link
+custody. One archived alias does not hold up the whole folder baseline. The
 Windows spool inherits only the actual producer SID and SYSTEM from a
 protected ACL. Source data is not overwritten or printed.
 

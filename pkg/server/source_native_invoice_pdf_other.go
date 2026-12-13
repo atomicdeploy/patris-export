@@ -11,7 +11,7 @@ func nativePDFLocalVolume(string) bool { return true }
 
 func nativePDFRegularPath(info os.FileInfo) bool { return info.Mode()&os.ModeSymlink == 0 }
 
-func openNativePDFStable(path string) (*os.File, error) { return os.Open(path) }
+func openNativePDFStableWithLinkPolicy(path string, _ bool) (*os.File, error) { return os.Open(path) }
 
 func ensurePrivateNativePDFDirectory(path string) error {
 	if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {

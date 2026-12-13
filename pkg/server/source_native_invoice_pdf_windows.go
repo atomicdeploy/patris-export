@@ -19,7 +19,7 @@ func nativePDFRegularPath(info os.FileInfo) bool {
 	return ok && fs.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0
 }
 
-func openNativePDFStable(path string) (*os.File, error) {
+func openNativePDFStableWithLinkPolicy(path string, allowArchivedLinks bool) (*os.File, error) {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
@@ -31,10 +31,14 @@ func openNativePDFStable(path string) (*os.File, error) {
 		return nil, err
 	}
 	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &info); err != nil || info.NumberOfLinks != 1 ||
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil || info.NumberOfLinks == 0 ||
 		info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
 		_ = windows.CloseHandle(h)
 		return nil, errNativeInvoicePDF
+	}
+	if info.NumberOfLinks != 1 && !allowArchivedLinks {
+		_ = windows.CloseHandle(h)
+		return nil, errNativeInvoicePDFLinked
 	}
 	return os.NewFile(uintptr(h), path), nil
 }

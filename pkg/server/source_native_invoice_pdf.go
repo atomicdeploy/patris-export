@@ -22,6 +22,7 @@ const nativeInvoicePDFScanBytes = 256 << 20
 const nativeInvoicePDFQuiet = 450 * time.Millisecond
 
 var errNativeInvoicePDF = errors.New("native_invoice_pdf_custody_unavailable")
+var errNativeInvoicePDFLinked = errors.New("native_invoice_pdf_linked_entry")
 
 // No filename, local path, document ID, customer detail or attachment grant
 // is serialized in the ready event. Association is an independent proof.
@@ -144,13 +145,20 @@ func (o *sourceDeliveryOutbox) setNativeInvoicePDFWatchState(state string) {
 }
 
 func readNativePDF(path string) ([]byte, os.FileInfo, error) {
+	return readNativePDFWithLinkPolicy(path, false)
+}
+
+func readNativePDFWithLinkPolicy(path string, allowArchivedLinks bool) ([]byte, os.FileInfo, error) {
 	before, err := os.Lstat(path)
 	if err != nil || !before.Mode().IsRegular() || !nativePDFRegularPath(before) ||
 		before.Size() < 0 || before.Size() > nativeInvoicePDFLimit {
 		return nil, nil, errNativeInvoicePDF
 	}
-	f, err := openNativePDFStable(path)
+	f, err := openNativePDFStableWithLinkPolicy(path, allowArchivedLinks)
 	if err != nil {
+		if errors.Is(err, errNativeInvoicePDFLinked) {
+			return nil, nil, errNativeInvoicePDFLinked
+		}
 		return nil, nil, errNativeInvoicePDF
 	}
 	defer f.Close()
@@ -288,7 +296,14 @@ func scanNativeInvoicePDFs(dir, spool, source, scope string, previous *nativeInv
 		if budget < 0 {
 			return nil, false, false, errNativeInvoicePDF
 		}
-		body, stable, err := readNativePDF(filepath.Join(dir, entry.Name()))
+		path := filepath.Join(dir, entry.Name())
+		body, stable, err := readNativePDFWithLinkPolicy(path, previous == nil)
+		linked := errors.Is(err, errNativeInvoicePDFLinked)
+		if linked {
+			// A confirmed alias may be hashed only for suppression. Do
+			// not retain its bytes or let a renamed/copy alias remint it.
+			body, stable, err = readNativePDFWithLinkPolicy(path, true)
+		}
 		if err != nil || marker.Length != stable.Size() || !marker.Modified.Equal(stable.ModTime()) {
 			pending = true
 			continue
@@ -296,7 +311,7 @@ func scanNativeInvoicePDFs(dir, spool, source, scope string, previous *nativeInv
 		digest := lifecycleHash(body)
 		artifact := "sha256:" + digest
 		_, known := next.Digests[digest]
-		ready := previous != nil && !seen && !known && marker.Modified.After(next.FloorAt) && now.After(next.FloorAt)
+		ready := previous != nil && !linked && !seen && !known && marker.Modified.After(next.FloorAt) && now.After(next.FloorAt)
 		if ready && !completeNativePDF(body) {
 			// A later write/rename can finish this file. Do not bind its
 			// name permanently to an incomplete prospective container.
