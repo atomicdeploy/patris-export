@@ -51,15 +51,16 @@ type sourceProductCreationsState struct {
 	Seen map[string]*sourceProductCreation `json:"seen"`
 	// Reserved wire anchors are stored once per catalog body, not once per
 	// Code. They do not prove a successful send or Woo commit.
-	CatalogAnchors    map[string]sourceCreationLinkAnchor `json:"catalog_anchors,omitempty"`
-	NativeHead        *sourceNativeCatalogHead            `json:"native_head,omitempty"`
-	Stream            *sourceCreationStreamState          `json:"lifecycle_stream,omitempty"`
-	TrackedPending    *sourceTrackedProductPending        `json:"tracked_pending,omitempty"`
-	TrackedWooOffer   *sourceTrackedWooOffer              `json:"tracked_woo_offer,omitempty"`
-	StockReorder      *sourceStockReorderState            `json:"stock_reorder,omitempty"`
-	NativeOrders      *nativePatrisOrderState             `json:"native_orders,omitempty"`
-	NativeOrderStream *nativePatrisOrderStreamState       `json:"native_order_stream,omitempty"`
-	NativeInvoicePDFs *nativeInvoicePDFState              `json:"native_invoice_pdfs,omitempty"`
+	CatalogAnchors         map[string]sourceCreationLinkAnchor `json:"catalog_anchors,omitempty"`
+	NativeHead             *sourceNativeCatalogHead            `json:"native_head,omitempty"`
+	Stream                 *sourceCreationStreamState          `json:"lifecycle_stream,omitempty"`
+	TrackedPending         *sourceTrackedProductPending        `json:"tracked_pending,omitempty"`
+	TrackedWooOffer        *sourceTrackedWooOffer              `json:"tracked_woo_offer,omitempty"`
+	StockReorder           *sourceStockReorderState            `json:"stock_reorder,omitempty"`
+	NativeOrders           *nativePatrisOrderState             `json:"native_orders,omitempty"`
+	NativeOrderStream      *nativePatrisOrderStreamState       `json:"native_order_stream,omitempty"`
+	NativeInvoicePDFs      *nativeInvoicePDFState              `json:"native_invoice_pdfs,omitempty"`
+	NativeInvoicePDFStream *nativeInvoicePDFStreamState        `json:"native_invoice_pdf_stream,omitempty"`
 	// First native-proof input from which the local-only Patris projection
 	// was qualified. This is not a new receiver receipt or a Woo marker.
 	LocalPatrisInput *sourceDeliveryContractIdentity `json:"local_patris_input,omitempty"`

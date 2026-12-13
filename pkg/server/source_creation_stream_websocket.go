@@ -17,6 +17,7 @@ const (
 	trackedUpdatesHeader       = "X-Patris-Track-Updates"
 	trackedStockReorderHeader  = "X-Patris-Track-Reorder"
 	nativeOrdersHeader         = "X-Patris-Track-Orders"
+	nativeInvoicePDFHeader     = "X-Patris-Track-Invoice-PDF"
 )
 
 type sourceCreationStreamSubscription struct {
@@ -105,6 +106,8 @@ func (s *Server) handleCreationStreamWebSocket(w http.ResponseWriter, r *http.Re
 	reorder := len(values) == 1 && values[0] == "1"
 	values = r.Header.Values(nativeOrdersHeader)
 	orders := len(values) == 1 && values[0] == "1"
+	values = r.Header.Values(nativeInvoicePDFHeader)
+	invoices := len(values) == 1 && values[0] == "1"
 	hello := sourceCreationStreamHello{
 		sourceCreationStreamSubscription: sourceCreationStreamSubscription{
 			Schema: sourceCreationStreamSchema, Type: "hello", ConsumerID: journal.state.Stream.ConsumerID,
@@ -134,10 +137,10 @@ func (s *Server) handleCreationStreamWebSocket(w http.ResponseWriter, r *http.Re
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	serveCreationStreamSocket(ctx, s.backgroundCtx, conn, outbox, hello, tracked, reorder, orders)
+	serveCreationStreamSocket(ctx, s.backgroundCtx, conn, outbox, hello, tracked, reorder, orders, invoices)
 }
 
-func serveCreationStreamSocket(ctx, shutdown context.Context, conn *websocket.Conn, outbox *sourceDeliveryOutbox, hello sourceCreationStreamHello, tracked, reorder, orders bool) {
+func serveCreationStreamSocket(ctx, shutdown context.Context, conn *websocket.Conn, outbox *sourceDeliveryOutbox, hello sourceCreationStreamHello, tracked, reorder, orders, invoices bool) {
 	var heartbeat sourceCreationStreamHeartbeats
 	var readyAt string
 	evidence := sourceCreationStreamFailure{"subscribe", "not_ready", 0}
@@ -262,7 +265,7 @@ func serveCreationStreamSocket(ctx, shutdown context.Context, conn *websocket.Co
 				return
 			default:
 			}
-			raw, recovery, err := outbox.nextCreationStreamFrameForNegotiated(tracked, reorder, orders)
+			raw, recovery, err := outbox.nextCreationStreamFrameWithInvoices(tracked, reorder, orders, invoices)
 			if err != nil {
 				evidence = sourceCreationStreamFailure{"outbox", "persistence_unavailable", 0}
 				closeWith(websocket.CloseInternalServerErr, "lifecycle persistence unavailable")
@@ -295,7 +298,7 @@ func serveCreationStreamSocket(ctx, shutdown context.Context, conn *websocket.Co
 				return
 			}
 			if waiting && receiptOnly && ack.Type == "resume" {
-				raw, err := outbox.resumeCreationStreamFrameForNegotiated(ack, orders)
+				raw, err := outbox.resumeCreationStreamFrameWithInvoices(ack, orders, invoices)
 				if err != nil {
 					evidence = sourceCreationStreamFailure{"receipt", "resume_denied", 0}
 					closeWith(websocket.ClosePolicyViolation, "exact unacquired lifecycle receipt required")
@@ -307,7 +310,7 @@ func serveCreationStreamSocket(ctx, shutdown context.Context, conn *websocket.Co
 				receiptOnly = false
 				continue
 			}
-			if !waiting || outbox.acknowledgeCreationStreamForNegotiated(ack, reorder, orders) != nil {
+			if !waiting || outbox.acknowledgeCreationStreamFrameWithInvoices(ack, reorder, orders, invoices) != nil {
 				evidence = sourceCreationStreamFailure{"receipt", "ack_denied", 0}
 				closeWith(websocket.ClosePolicyViolation, "exact committed lifecycle receipt required")
 				return

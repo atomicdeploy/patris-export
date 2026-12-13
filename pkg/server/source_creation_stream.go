@@ -16,14 +16,15 @@ import (
 const sourceCreationStreamSchema = "patris.product-creation-stream.v1"
 
 type sourceCreationStreamConfig struct {
-	consumerID        string
-	tokenEnv          string
-	notifyTelegram    bool
-	trackUpdates      bool
-	trackWooEvidence  bool
-	stageTrackedWoo   bool
-	trackStockReorder bool
-	nativeOrderScope  nativePatrisOrderScope
+	consumerID            string
+	tokenEnv              string
+	notifyTelegram        bool
+	trackUpdates          bool
+	trackWooEvidence      bool
+	stageTrackedWoo       bool
+	trackStockReorder     bool
+	nativeOrderScope      nativePatrisOrderScope
+	nativeInvoicePDFScope string
 }
 
 func lifecycleStreamEnabled(cfg updateout.Config) bool {
@@ -54,7 +55,8 @@ func protectedCreationStreamConfig(cfg appconfig.Config) (*sourceCreationStreamC
 		if lifecycleStreamTelegramRequested(delivery) || (delivery.LifecycleStream != nil &&
 			(delivery.LifecycleStream.TrackUpdates || delivery.LifecycleStream.TrackWooEvidence || delivery.LifecycleStream.StageTrackedWoo || delivery.LifecycleStream.TrackStockReorder ||
 				delivery.LifecycleStream.NativeOrderBookSHA != "" || delivery.LifecycleStream.NativeOrderFiscalYear != "" || delivery.LifecycleStream.StreamNativeOrders ||
-				delivery.LifecycleStream.NativeInvoicePDFDirectory != "" || delivery.LifecycleStream.NativeInvoicePDFScopeSHA != "")) {
+				delivery.LifecycleStream.NativeInvoicePDFDirectory != "" || delivery.LifecycleStream.NativeInvoicePDFScopeSHA != "" ||
+				delivery.LifecycleStream.StreamNativeInvoicePDFs)) {
 			return nil, errSourceProductLifecycleScope
 		}
 		return nil, nil
@@ -64,7 +66,7 @@ func protectedCreationStreamConfig(cfg appconfig.Config) (*sourceCreationStreamC
 	if err != nil || (stream.StreamNativeOrders && !orderEnrolled) {
 		return nil, errSourceProductLifecycleScope
 	}
-	if _, _, err := nativePDFEnrollment(stream); err != nil {
+	if _, pdfEnrolled, err := nativePDFEnrollment(stream); err != nil || (stream.StreamNativeInvoicePDFs && !pdfEnrolled) {
 		return nil, errSourceProductLifecycleScope
 	}
 	if !creationLinkEnabled(delivery) || (stream.TrackUpdates && !stream.NotifyTelegram) ||
@@ -84,6 +86,9 @@ func protectedCreationStreamConfig(cfg appconfig.Config) (*sourceCreationStreamC
 		trackStockReorder: stream.TrackStockReorder}
 	if stream.StreamNativeOrders {
 		config.nativeOrderScope = orderScope
+	}
+	if stream.StreamNativeInvoicePDFs {
+		config.nativeInvoicePDFScope = stream.NativeInvoicePDFScopeSHA
 	}
 	source, owner, ok := protectedCreationLinkCredentials(cfg)
 	token := config.token()
@@ -143,7 +148,7 @@ func (ack sourceCreationStreamAck) matchesOffer(record *sourceProductCreation, f
 func validSourceCreationStream(state sourceProductCreationsState) bool {
 	stream := state.Stream
 	if stream == nil {
-		if state.TrackedPending != nil || state.StockReorder != nil || state.NativeOrderStream != nil {
+		if state.TrackedPending != nil || state.StockReorder != nil || state.NativeOrderStream != nil || state.NativeInvoicePDFStream != nil {
 			return false
 		}
 		for _, record := range state.Seen {
@@ -259,6 +264,35 @@ func validSourceCreationStream(state sourceProductCreationsState) bool {
 				pending.Cursor != stream.Acked+1 || pending.Cursor > stream.Tail || stream.OfferedFrameSHA != ack.FrameSHA {
 				return false
 			}
+			ordinals[pending.Cursor] = true
+			count++
+		}
+	}
+	if pdf := state.NativeInvoicePDFStream; pdf != nil {
+		if state.NativeInvoicePDFs == nil || len(pdf.Received) > nativeInvoicePDFEntries ||
+			(pdf.Pending == nil && len(pdf.Received) == 0) || uint64(len(pdf.Received)) > ^uint64(0)-count {
+			return false
+		}
+		for digest, receipt := range pdf.Received {
+			event, raw, exact := nativePDFReadyEvent(state.NativeInvoicePDFs, state.SourceID, digest)
+			if !exact || receipt.Cursor == 0 || receipt.Cursor > stream.Acked || ordinals[receipt.Cursor] ||
+				!validDiscoveryDigest("sha256:"+receipt.FrameSHA) {
+				return false
+			}
+			ordinals[receipt.Cursor] = true
+			if receipt.Cursor == stream.Acked {
+				lastMatched = *stream.LastReceipt == (sourceCreationStreamAck{sourceCreationStreamSchema, "ack", receipt.Cursor,
+					event.EventID, lifecycleHash([]byte(raw)), receipt.FrameSHA, "committed"})
+			}
+		}
+		count += uint64(len(pdf.Received))
+		if pending := pdf.Pending; pending != nil {
+			ack, valid := pending.receipt(state)
+			_, completed := pdf.Received[pending.Digest]
+			if !valid || completed || count == ^uint64(0) || ordinals[pending.Cursor] ||
+				pending.Cursor != stream.Acked+1 || pending.Cursor > stream.Tail || stream.OfferedFrameSHA != ack.FrameSHA {
+				return false
+			}
 			count++
 		}
 	}
@@ -344,6 +378,10 @@ func (outbox *sourceDeliveryOutbox) nextCreationStreamFrameForCapabilities(track
 }
 
 func (outbox *sourceDeliveryOutbox) nextCreationStreamFrameForNegotiated(tracked, reorder, orders bool) (raw []byte, receiptOnly bool, err error) {
+	return outbox.nextCreationStreamFrameWithInvoices(tracked, reorder, orders, false)
+}
+
+func (outbox *sourceDeliveryOutbox) nextCreationStreamFrameWithInvoices(tracked, reorder, orders, invoices bool) (raw []byte, receiptOnly bool, err error) {
 	outbox.mu.Lock()
 	defer outbox.mu.Unlock()
 	journal, ok := outbox.creationStreamLocked()
@@ -351,6 +389,15 @@ func (outbox *sourceDeliveryOutbox) nextCreationStreamFrameForNegotiated(tracked
 		return nil, false, errSourceProductLifecycleScope
 	}
 	stream := journal.state.Stream
+	if pending := journal.state.nativeInvoicePDFStreamPending(); pending != nil {
+		ack, exact := pending.receipt(journal.state)
+		if !exact || ack.Cursor != stream.Acked+1 || stream.OfferedFrameSHA != ack.FrameSHA {
+			return nil, false, errNativeInvoicePDF
+		}
+		raw, err := json.Marshal(sourceCreationStreamStatus{sourceCreationStreamSchema, "receipt_required", ack.Cursor,
+			ack.EventID, ack.EventSHA, ack.FrameSHA})
+		return raw, true, err
+	}
 	if pending := journal.state.nativePatrisOrderStreamPending(); pending != nil {
 		// Exact receipt reconciliation is not a new order admission and
 		// cannot be disabled by removing the capability or producer flag.
@@ -376,6 +423,21 @@ func (outbox *sourceDeliveryOutbox) nextCreationStreamFrameForNegotiated(tracked
 		return raw, true, err
 	}
 	if stream.Acked == stream.Tail {
+		pdfDigest := ""
+		if invoices && journal.lifecycle.stream.permitsInvoicePDFOffer(journal.state) {
+			pdfDigest, err = journal.state.nextNativeInvoicePDF()
+			if err != nil {
+				return nil, false, err
+			}
+		}
+		// Respect already-assigned product cursors. At idle rotate the
+		// optional channels so a continuous stock/order stream cannot
+		// starve a sealed PDF readiness event.
+		if pdfDigest != "" && stream.LastReceipt != nil && journal.state.NativeOrderStream != nil &&
+			journal.state.NativeOrderStream.Received[stream.LastReceipt.EventID].Cursor == stream.Acked {
+			raw, err := journal.offerNativeInvoicePDF(pdfDigest)
+			return raw, false, err
+		}
 		stockReady := reorder && journal.lifecycle.stream.trackStockReorder && stock != nil && len(stock.Queued) != 0
 		afterStock := stock != nil && stock.LastAck != nil && stock.LastAck.Cursor == stream.Acked
 		if stockReady && !afterStock {
@@ -391,6 +453,10 @@ func (outbox *sourceDeliveryOutbox) nextCreationStreamFrameForNegotiated(tracked
 				raw, err := journal.offerNativePatrisOrder(id)
 				return raw, false, err
 			}
+		}
+		if pdfDigest != "" {
+			raw, err := journal.offerNativeInvoicePDF(pdfDigest)
+			return raw, false, err
 		}
 		if stockReady {
 			raw, err := journal.offerStockReorder()
@@ -453,6 +519,10 @@ func (outbox *sourceDeliveryOutbox) resumeCreationStreamFrame(proof sourceCreati
 }
 
 func (outbox *sourceDeliveryOutbox) resumeCreationStreamFrameForNegotiated(proof sourceCreationStreamAck, orders bool) ([]byte, error) {
+	return outbox.resumeCreationStreamFrameWithInvoices(proof, orders, false)
+}
+
+func (outbox *sourceDeliveryOutbox) resumeCreationStreamFrameWithInvoices(proof sourceCreationStreamAck, orders, invoices bool) ([]byte, error) {
 	outbox.mu.Lock()
 	defer outbox.mu.Unlock()
 	journal, ok := outbox.creationStreamLocked()
@@ -462,6 +532,15 @@ func (outbox *sourceDeliveryOutbox) resumeCreationStreamFrameForNegotiated(proof
 	stream := journal.state.Stream
 	if proof.Type != "resume" || proof.AdmissionState != "absent" || stream.OfferedFrameSHA == "" || proof.Cursor != stream.Acked+1 {
 		return nil, errSourceCreationStreamAck
+	}
+	if pending := journal.state.nativeInvoicePDFStreamPending(); pending != nil && pending.Cursor == proof.Cursor {
+		ack, exact := pending.receipt(journal.state)
+		ack.Type, ack.AdmissionState = "resume", "absent"
+		if !invoices || !journal.lifecycle.stream.permitsInvoicePDFOffer(journal.state) ||
+			!exact || proof != ack || stream.OfferedFrameSHA != ack.FrameSHA {
+			return nil, errSourceCreationStreamAck
+		}
+		return bytes.Clone(pending.Frame), nil
 	}
 	if pending := journal.state.nativePatrisOrderStreamPending(); pending != nil && pending.Cursor == proof.Cursor {
 		ack, exact := pending.receipt(journal.state.NativeOrders)
@@ -508,6 +587,10 @@ func (outbox *sourceDeliveryOutbox) acknowledgeCreationStreamForCapabilities(ack
 }
 
 func (outbox *sourceDeliveryOutbox) acknowledgeCreationStreamForNegotiated(ack sourceCreationStreamAck, reorder, orders bool) error {
+	return outbox.acknowledgeCreationStreamFrameWithInvoices(ack, reorder, orders, false)
+}
+
+func (outbox *sourceDeliveryOutbox) acknowledgeCreationStreamFrameWithInvoices(ack sourceCreationStreamAck, reorder, orders, invoices bool) error {
 	outbox.mu.Lock()
 	defer outbox.mu.Unlock()
 	journal, ok := outbox.creationStreamLocked()
@@ -521,7 +604,15 @@ func (outbox *sourceDeliveryOutbox) acknowledgeCreationStreamForNegotiated(ack s
 	candidate := journal.state
 	stockAcked := false
 	orderAcked := false
-	if pending := candidate.nativePatrisOrderStreamPending(); pending != nil && pending.Cursor == ack.Cursor {
+	pdfAcked := false
+	if pending := candidate.nativeInvoicePDFStreamPending(); pending != nil && pending.Cursor == ack.Cursor {
+		expected, exact := pending.receipt(candidate)
+		if !exact || expected != ack || stream.OfferedFrameSHA != ack.FrameSHA {
+			return errSourceCreationStreamAck
+		}
+		candidate = candidate.withNativeInvoicePDFAck(ack)
+		pdfAcked = true
+	} else if pending := candidate.nativePatrisOrderStreamPending(); pending != nil && pending.Cursor == ack.Cursor {
 		expected, exact := pending.receipt(candidate.NativeOrders)
 		if !exact || expected != ack || stream.OfferedFrameSHA != ack.FrameSHA {
 			return errSourceCreationStreamAck
@@ -557,10 +648,10 @@ func (outbox *sourceDeliveryOutbox) acknowledgeCreationStreamForNegotiated(ack s
 	// Preserve the existing reorder/track rotation when orders are absent.
 	// With all three ready, a reorder ACK can yield to an order, and an
 	// order ACK gives the existing tracked-update lane its turn.
-	stockReady := reorder && !stockAcked && !orderAcked && journal.lifecycle.stream.trackStockReorder &&
+	stockReady := reorder && !stockAcked && !orderAcked && !pdfAcked && journal.lifecycle.stream.trackStockReorder &&
 		candidate.StockReorder != nil && len(candidate.StockReorder.Queued) != 0 && updated.Acked == updated.Tail
 	orderReady := false
-	if orders && !stockReady && !orderAcked && updated.Acked == updated.Tail &&
+	if orders && !stockReady && !orderAcked && !pdfAcked && updated.Acked == updated.Tail &&
 		journal.lifecycle.stream.permitsNativePatrisOrderOffer(candidate) {
 		id, err := candidate.nextNativePatrisOrder()
 		if err != nil {
@@ -568,7 +659,16 @@ func (outbox *sourceDeliveryOutbox) acknowledgeCreationStreamForNegotiated(ack s
 		}
 		orderReady = id != ""
 	}
-	if journal.lifecycle.stream.trackUpdates && !stockReady && !orderReady {
+	pdfReady := false
+	if invoices && !stockReady && !orderReady && !pdfAcked && updated.Acked == updated.Tail &&
+		journal.lifecycle.stream.permitsInvoicePDFOffer(candidate) {
+		digest, err := candidate.nextNativeInvoicePDF()
+		if err != nil {
+			return err
+		}
+		pdfReady = digest != ""
+	}
+	if journal.lifecycle.stream.trackUpdates && !stockReady && !orderReady && !pdfReady {
 		var err error
 		candidate, err = reserveNextObservedTrackedRevision(candidate)
 		if err != nil {

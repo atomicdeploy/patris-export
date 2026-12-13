@@ -75,6 +75,7 @@ type LifecycleStreamConfig struct {
 	StreamNativeOrders        bool   `json:"stream_native_orders,omitempty" yaml:"stream_native_orders,omitempty" toml:"stream_native_orders,omitempty"`
 	NativeInvoicePDFDirectory string `json:"native_invoice_pdf_directory,omitempty" yaml:"native_invoice_pdf_directory,omitempty" toml:"native_invoice_pdf_directory,omitempty"`
 	NativeInvoicePDFScopeSHA  string `json:"native_invoice_pdf_scope_sha256,omitempty" yaml:"native_invoice_pdf_scope_sha256,omitempty" toml:"native_invoice_pdf_scope_sha256,omitempty"`
+	StreamNativeInvoicePDFs   bool   `json:"stream_native_invoice_pdfs,omitempty" yaml:"stream_native_invoice_pdfs,omitempty" toml:"stream_native_invoice_pdfs,omitempty"`
 	NativeOrderBookSHA        string `json:"native_order_book_sha256,omitempty" yaml:"native_order_book_sha256,omitempty" toml:"native_order_book_sha256,omitempty"`
 	NativeOrderFiscalYear     string `json:"native_order_fiscal_year,omitempty" yaml:"native_order_fiscal_year,omitempty" toml:"native_order_fiscal_year,omitempty"`
 }

@@ -74,10 +74,7 @@ func (state *nativeInvoicePDFState) valid(source string) bool {
 			continue
 		}
 		var e nativeInvoicePDFEvent
-		if len(raw) > 1024 || json.Unmarshal([]byte(raw), &e) != nil || e.Kind != nativeInvoicePDFKind ||
-			e.SourceID != source || e.ScopeSHA != state.ScopeSHA || e.FileSHA != artifact ||
-			e.EventID != nativePDFID(source, state.ScopeSHA, artifact) || !e.ObservedAt.After(state.FloorAt) ||
-			e.ByteLength <= 0 || e.ByteLength > nativeInvoicePDFLimit {
+		if !readExactNativePDFReadyEvent(state, source, digest, raw, &e) {
 			return false
 		}
 		compact, err := json.Marshal(e)
@@ -250,6 +247,10 @@ func (o *sourceDeliveryOutbox) observeNativeInvoicePDFs(dir, spool string) error
 		if j.persist(candidate) != nil {
 			o.nativeInvoicePDFWatchState = "custody_pending"
 			return errNativeInvoicePDF
+		}
+		if j.lifecycle != nil && j.lifecycle.stream.permitsInvoicePDFOffer(j.state) {
+			// Wake the already owned stream loop, not an external effect.
+			o.signalCreationStream()
 		}
 	}
 	if pending {

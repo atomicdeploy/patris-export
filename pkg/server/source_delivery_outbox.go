@@ -111,7 +111,8 @@ func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox
 		if lifecycleStreamEnabled(cfg.SendUpdates) || lifecycleStreamTelegramRequested(cfg.SendUpdates) ||
 			(cfg.SendUpdates.LifecycleStream != nil && (cfg.SendUpdates.LifecycleStream.TrackWooEvidence || cfg.SendUpdates.LifecycleStream.StageTrackedWoo ||
 				cfg.SendUpdates.LifecycleStream.TrackStockReorder || cfg.SendUpdates.LifecycleStream.StreamNativeOrders ||
-				cfg.SendUpdates.LifecycleStream.NativeInvoicePDFDirectory != "" || cfg.SendUpdates.LifecycleStream.NativeInvoicePDFScopeSHA != "")) {
+				cfg.SendUpdates.LifecycleStream.NativeInvoicePDFDirectory != "" || cfg.SendUpdates.LifecycleStream.NativeInvoicePDFScopeSHA != "" ||
+				cfg.SendUpdates.LifecycleStream.StreamNativeInvoicePDFs)) {
 			return nil, errSourceProductLifecycleScope
 		}
 	}
@@ -901,6 +902,12 @@ func (outbox *sourceDeliveryOutbox) status() map[string]interface{} {
 				}
 			}
 			pdf["baseline_seeded"], pdf["ready_count"] = true, count
+			if j.lifecycle != nil {
+				pdf["stream_enabled"] = j.lifecycle.stream.permitsInvoicePDFOffer(j.state)
+			}
+			if stream := j.state.NativeInvoicePDFStream; stream != nil {
+				pdf["stream_receipts"], pdf["stream_pending"] = len(stream.Received), stream.Pending != nil
+			}
 		}
 		result["native_invoice_pdf_capture"] = pdf
 	}
