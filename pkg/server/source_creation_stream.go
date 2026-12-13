@@ -51,12 +51,16 @@ func protectedCreationStreamConfig(cfg appconfig.Config) (*sourceCreationStreamC
 	delivery := updateout.Normalize(cfg.SendUpdates)
 	if !lifecycleStreamEnabled(delivery) {
 		if lifecycleStreamTelegramRequested(delivery) || (delivery.LifecycleStream != nil &&
-			(delivery.LifecycleStream.TrackUpdates || delivery.LifecycleStream.TrackWooEvidence || delivery.LifecycleStream.StageTrackedWoo || delivery.LifecycleStream.TrackStockReorder)) {
+			(delivery.LifecycleStream.TrackUpdates || delivery.LifecycleStream.TrackWooEvidence || delivery.LifecycleStream.StageTrackedWoo || delivery.LifecycleStream.TrackStockReorder ||
+				delivery.LifecycleStream.NativeOrderBookSHA != "" || delivery.LifecycleStream.NativeOrderFiscalYear != "")) {
 			return nil, errSourceProductLifecycleScope
 		}
 		return nil, nil
 	}
 	stream := delivery.LifecycleStream
+	if _, _, err := nativePatrisOrderEnrollment(stream); err != nil {
+		return nil, errSourceProductLifecycleScope
+	}
 	if !creationLinkEnabled(delivery) || (stream.TrackUpdates && !stream.NotifyTelegram) ||
 		(stream.TrackWooEvidence && !stream.TrackUpdates) || (stream.StageTrackedWoo && !stream.TrackWooEvidence) ||
 		!validLifecycleText(stream.ConsumerID) || !portableEnvironmentReference(stream.TokenEnv) ||
