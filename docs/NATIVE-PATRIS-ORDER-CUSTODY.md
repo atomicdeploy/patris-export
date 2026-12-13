@@ -102,8 +102,25 @@ SHA-256, byte length, immutable event ID and UTC observation time. No
 filename, path, customer, order identity, financial data, PDF bytes or
 destination is published by this signal. The PDF bytes remain local in the
 protected content-addressed spool and are rehashed after placement. The
-V4 capture member records evidence only after that proof. A later
-authorized, matching receiver can wake the existing investigation path;
-no sender, new subscription, n8n action or expiry change is enabled by
-local readiness. Never treat this event as proof of the invoice identity,
-latest native revision, official PDF, or recipient delivery.
+V4 capture member records evidence only after that proof. No transport
+is enabled by local readiness alone.
+
+The existing WebSocket can offer `invoice_pdf_ready` metadata only
+when the protected `stream_native_invoice_pdfs` flag is enabled and its
+already authenticated peer presents exactly one
+`X-Patris-Track-Invoice-PDF: 1` value. The exact four-field carrier and
+original seven-field raw event use the same mixed stream, scoped folder,
+cursor and receipt rules as other native kinds. The existing broker role
+independently pins the original locally enrolled scope and floor. The
+receipt means durable metadata admission, not authority to fetch, disclose
+or send a document. No side path, new subscriber, job or destination is
+created.
+
+The only outstanding offer is stored before network I/O; after reconnect,
+reconcile the original exact ACK or authenticated serialized absence.
+Drain before disabling either endpoint. A known committed receipt can
+settle after prospective disable, but the disabled sender will not resume
+an absent offer or skip its cursor. Keep compatible V4 custody for
+`native_invoice_pdf_stream` after the first offer; do not restore an older
+journal. Never treat this event as proof of invoice identity, current
+native revision, official artifact, n8n execution or recipient delivery.
