@@ -72,6 +72,7 @@ type LifecycleStreamConfig struct {
 	TrackWooEvidence      bool   `json:"track_woo_evidence,omitempty" yaml:"track_woo_evidence,omitempty" toml:"track_woo_evidence,omitempty"`
 	StageTrackedWoo       bool   `json:"stage_tracked_woo,omitempty" yaml:"stage_tracked_woo,omitempty" toml:"stage_tracked_woo,omitempty"`
 	TrackStockReorder     bool   `json:"track_stock_reorder,omitempty" yaml:"track_stock_reorder,omitempty" toml:"track_stock_reorder,omitempty"`
+	StreamNativeOrders    bool   `json:"stream_native_orders,omitempty" yaml:"stream_native_orders,omitempty" toml:"stream_native_orders,omitempty"`
 	NativeOrderBookSHA    string `json:"native_order_book_sha256,omitempty" yaml:"native_order_book_sha256,omitempty" toml:"native_order_book_sha256,omitempty"`
 	NativeOrderFiscalYear string `json:"native_order_fiscal_year,omitempty" yaml:"native_order_fiscal_year,omitempty" toml:"native_order_fiscal_year,omitempty"`
 }

@@ -109,7 +109,7 @@ func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox
 		}
 		if lifecycleStreamEnabled(cfg.SendUpdates) || lifecycleStreamTelegramRequested(cfg.SendUpdates) ||
 			(cfg.SendUpdates.LifecycleStream != nil && (cfg.SendUpdates.LifecycleStream.TrackWooEvidence || cfg.SendUpdates.LifecycleStream.StageTrackedWoo ||
-				cfg.SendUpdates.LifecycleStream.TrackStockReorder)) {
+				cfg.SendUpdates.LifecycleStream.TrackStockReorder || cfg.SendUpdates.LifecycleStream.StreamNativeOrders)) {
 			return nil, errSourceProductLifecycleScope
 		}
 	}

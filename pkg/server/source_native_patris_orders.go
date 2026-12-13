@@ -169,9 +169,8 @@ func (orders *nativePatrisOrderState) valid(source string) bool {
 }
 
 // recordNativePatrisOrders only implements the commit-before-I/O boundary.
-// No production caller is wired by this change. A later protected reader
-// must establish same-book coherence and request a silent baseline once.
-// No new cursor, subscriber, sender or artifact grant is created here.
+// The protected reader establishes same-book coherence and silently seeds
+// the baseline once. Capture never allocates a cursor or grants an effect.
 func (outbox *sourceDeliveryOutbox) recordNativePatrisOrders(approved nativePatrisOrderScope, snapshot nativePatrisOrderSnapshot, baseline bool) (int, error) {
 	outbox.mu.Lock()
 	defer outbox.mu.Unlock()
@@ -250,6 +249,10 @@ func (outbox *sourceDeliveryOutbox) recordNativePatrisOrders(approved nativePatr
 	candidate.NativeOrders = &next
 	if err := journal.persist(candidate); err != nil {
 		return 0, err
+	}
+	if added != 0 && journal.lifecycle != nil && journal.lifecycle.stream != nil &&
+		journal.lifecycle.stream.nativeOrderScope == approved {
+		outbox.signalCreationStream()
 	}
 	return added, nil
 }
