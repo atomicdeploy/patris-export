@@ -46,12 +46,31 @@ coherent local copy. Wraz fields are allowlisted; unsupported document types
 do not enter this source, and definite invalid candidate groups are held.
 The catalog-only config has no default order source.
 
-No order WebSocket capability is wired by this change. It does not deliver
-a frame, reserve an ordinal, open a subscriber, start a new worker, alter
-the trial, send Telegram or write a Woo association. A later matched
-receiver must admit and ACK exact order evidence independent of attachment
-availability before the same cursor can carry orders. A V4 reader without
-`native_orders` support cannot read a journal containing order custody.
-For recovery after enrollment, use the same compatible reader with the two
-enrollment fields omitted, retaining the current journal and all post-cut
-product records. Do not start an old binary or restore a stale journal.
+Local capture does not allocate a stream cursor. The existing authenticated
+WebSocket may offer the closed `order_created` frame only when the protected
+`stream_native_orders` setting and exactly one
+`X-Patris-Track-Orders: 1` header are present, and the original local book
+and fiscal scope match. Both are off by default. This is a receiver-first
+operation: the existing broker must durably admit the opaque native event
+and return the exact receipt without waiting for PDF, a recipient grant,
+Woo or a provider. No new subscriber, worker, destination or effect is
+created, and previously silent baseline identities are never offered.
+
+An offer reserves one ordinal in the existing mixed stream and freezes the
+exact outer bytes before any write. The authenticated peer reconciles a
+lost acknowledgement via the existing `receipt_required` and exact ACK or
+serialized absence. A pending order reservation always remains readable
+for matching ACK, even after turning off new order offers; an absent result
+cannot re-offer with the capability or producer setting off. Before disabling
+either endpoint operationally, drain and prove the existing cursor is
+settled. Never skip an ordinal, clear a reservation, or regenerate an already
+offered event. Separate PDF association and any staff delivery remain out
+of scope for this transport.
+
+A V4 reader without `native_orders` support cannot read a journal
+containing order custody. Likewise, after the first transport reservation,
+use a compatible reader that preserves `native_order_stream`. To stop new
+offers, disable only `stream_native_orders`; to stop local observation,
+remove both local enrollment fields as well, retaining the current journal
+and all post-cut product records. Do not start an old binary or restore a
+stale journal.
