@@ -135,11 +135,31 @@ func (s *Server) handleCreationStreamWebSocket(w http.ResponseWriter, r *http.Re
 }
 
 func serveCreationStreamSocket(ctx, shutdown context.Context, conn *websocket.Conn, outbox *sourceDeliveryOutbox, hello sourceCreationStreamHello, tracked, reorder bool) {
+	var heartbeat sourceCreationStreamHeartbeats
+	var readyAt string
+	evidence := sourceCreationStreamFailure{"subscribe", "not_ready", 0}
+	writtenCode := 0
+	defer func() {
+		row := sourceCreationStreamCloseEvidence{
+			ClosedAt: time.Now().UTC(), ReadyAt: readyAt, Phase: evidence.phase, Kind: evidence.kind,
+			ReceivedCode: evidence.peerCode, WrittenCode: writtenCode,
+			LastPing: creationStreamClockText(heartbeat.ping.Load()), LastPong: creationStreamClockText(heartbeat.pong.Load()),
+			LastPeerPing: creationStreamClockText(heartbeat.peerPing.Load()), LastPongWrite: creationStreamClockText(heartbeat.pongWrite.Load()),
+		}
+		if failed := heartbeat.pongFailure.Load(); failed != nil {
+			row.LastPongFailure = failed.at.Format(time.RFC3339Nano)
+			row.PongFailureKind = failed.kind
+		}
+		outbox.streamCloseHistory.record(row)
+	}()
 	closeWith := func(code int, message string) {
-		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, message), time.Now().Add(creationStreamWriteTimeout))
+		if conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, message), time.Now().Add(creationStreamWriteTimeout)) == nil {
+			writtenCode = code
+		}
 	}
 	conn.SetReadLimit(lifecycleMaxReceiptBytes)
-	if conn.SetReadDeadline(time.Now().Add(creationStreamWriteTimeout)) != nil {
+	if err := conn.SetReadDeadline(time.Now().Add(creationStreamWriteTimeout)); err != nil {
+		evidence = creationStreamFailure("subscribe_deadline", err)
 		return
 	}
 	kind, data, err := conn.ReadMessage()
@@ -148,29 +168,58 @@ func serveCreationStreamSocket(ctx, shutdown context.Context, conn *websocket.Co
 	var got sourceCreationStreamSubscription
 	if err != nil || kind != websocket.TextMessage || !creationStreamControlFields(data, "schema", "type", "consumer_id", "source_id", "dataset") ||
 		json.Unmarshal(data, &got) != nil || got != subscription {
+		evidence = sourceCreationStreamFailure{"subscribe", "invalid_subscription", 0}
+		if err != nil {
+			evidence = creationStreamFailure("subscribe_read", err)
+		}
 		closeWith(websocket.ClosePolicyViolation, "exact lifecycle scope required")
 		return
 	}
-	if conn.SetWriteDeadline(time.Now().Add(creationStreamWriteTimeout)) != nil || conn.WriteJSON(hello) != nil ||
-		conn.SetReadDeadline(time.Now().Add(creationStreamReadTimeout)) != nil {
+	if err := conn.SetWriteDeadline(time.Now().Add(creationStreamWriteTimeout)); err != nil {
+		evidence = creationStreamFailure("hello_deadline", err)
 		return
 	}
+	if err := conn.WriteJSON(hello); err != nil {
+		evidence = creationStreamFailure("hello_write", err)
+		return
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(creationStreamReadTimeout)); err != nil {
+		evidence = creationStreamFailure("stream_deadline", err)
+		return
+	}
+	readyAt = time.Now().UTC().Format(time.RFC3339Nano)
+	conn.SetPingHandler(func(data string) error {
+		// The pinned Gorilla default answers with the same bytes and a
+		// one-second control-write budget. Capture the typed result before
+		// the default suppression of temporary errors.
+		return heartbeat.handlePing(func() error {
+			return conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(time.Second))
+		})
+	})
 	conn.SetPongHandler(func(string) error {
+		heartbeat.pong.Store(time.Now().UnixNano())
 		return conn.SetReadDeadline(time.Now().Add(creationStreamReadTimeout))
 	})
 	acks := make(chan sourceCreationStreamAck)
+	readerExit := make(chan sourceCreationStreamFailure, 1)
 	// Only this reader handles input (including pong). The output loop owns
 	// all writes and closes the socket on exit to release the reader.
 	go func() {
-		defer close(acks)
+		failure := sourceCreationStreamFailure{"stream_read", "request_cancelled", 0}
+		defer func() {
+			readerExit <- failure
+			close(acks)
+		}()
 		for {
 			kind, raw, err := conn.ReadMessage()
 			var ack sourceCreationStreamAck
 			if err != nil {
+				failure = creationStreamFailure("stream_read", err)
 				return
 			}
 			if kind != websocket.TextMessage || !creationStreamControlFields(raw, "schema", "type", "cursor", "event_id", "event_sha256", "frame_sha256", "admission_state") ||
 				json.Unmarshal(raw, &ack) != nil {
+				failure = sourceCreationStreamFailure{"stream_read", "invalid_control", 0}
 				return
 			}
 			select {
@@ -190,21 +239,29 @@ func serveCreationStreamSocket(ctx, shutdown context.Context, conn *websocket.Co
 	receiptOnly := false
 	write := func(raw []byte) error {
 		if err := conn.SetWriteDeadline(time.Now().Add(creationStreamWriteTimeout)); err != nil {
+			evidence = creationStreamFailure("frame_deadline", err)
 			return err
 		}
-		return conn.WriteMessage(websocket.TextMessage, raw)
+		err := conn.WriteMessage(websocket.TextMessage, raw)
+		if err != nil {
+			evidence = creationStreamFailure("frame_write", err)
+		}
+		return err
 	}
 	for {
 		if !waiting {
 			select {
 			case <-ctx.Done():
+				evidence = sourceCreationStreamFailure{"stream", "request_cancelled", 0}
 				return
 			case <-stop:
+				evidence = sourceCreationStreamFailure{"stream", "server_shutdown", 0}
 				return
 			default:
 			}
 			raw, recovery, err := outbox.nextCreationStreamFrameForCapabilities(tracked, reorder)
 			if err != nil {
+				evidence = sourceCreationStreamFailure{"outbox", "persistence_unavailable", 0}
 				closeWith(websocket.CloseInternalServerErr, "lifecycle persistence unavailable")
 				return
 			}
@@ -217,21 +274,27 @@ func serveCreationStreamSocket(ctx, shutdown context.Context, conn *websocket.Co
 		}
 		select {
 		case <-ctx.Done():
+			evidence = sourceCreationStreamFailure{"stream", "request_cancelled", 0}
 			return
 		case <-stop:
+			evidence = sourceCreationStreamFailure{"stream", "server_shutdown", 0}
 			return
 		case <-outbox.streamWake:
 		case <-ping.C:
-			if conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(creationStreamWriteTimeout)) != nil {
+			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(creationStreamWriteTimeout)); err != nil {
+				evidence = creationStreamFailure("ping_write", err)
 				return
 			}
+			heartbeat.ping.Store(time.Now().UnixNano())
 		case ack, ok := <-acks:
 			if !ok {
+				evidence = <-readerExit
 				return
 			}
 			if waiting && receiptOnly && ack.Type == "resume" {
 				raw, err := outbox.resumeCreationStreamFrame(ack)
 				if err != nil {
+					evidence = sourceCreationStreamFailure{"receipt", "resume_denied", 0}
 					closeWith(websocket.ClosePolicyViolation, "exact unacquired lifecycle receipt required")
 					return
 				}
@@ -242,6 +305,7 @@ func serveCreationStreamSocket(ctx, shutdown context.Context, conn *websocket.Co
 				continue
 			}
 			if !waiting || outbox.acknowledgeCreationStreamForCapabilities(ack, reorder) != nil {
+				evidence = sourceCreationStreamFailure{"receipt", "ack_denied", 0}
 				closeWith(websocket.ClosePolicyViolation, "exact committed lifecycle receipt required")
 				return
 			}
@@ -253,7 +317,12 @@ func serveCreationStreamSocket(ctx, shutdown context.Context, conn *websocket.Co
 				Cursor   uint64 `json:"cursor,string"`
 				FrameSHA string `json:"frame_sha256"`
 			}{sourceCreationStreamSchema, "acknowledged", ack.Cursor, ack.FrameSHA}
-			if conn.SetWriteDeadline(time.Now().Add(creationStreamWriteTimeout)) != nil || conn.WriteJSON(confirm) != nil {
+			if err := conn.SetWriteDeadline(time.Now().Add(creationStreamWriteTimeout)); err != nil {
+				evidence = creationStreamFailure("acknowledged_deadline", err)
+				return
+			}
+			if err := conn.WriteJSON(confirm); err != nil {
+				evidence = creationStreamFailure("acknowledged_write", err)
 				return
 			}
 			waiting = false

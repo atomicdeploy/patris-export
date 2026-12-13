@@ -341,3 +341,17 @@ binary accept the journal by stripping evidence or clearing its cursor.
   and existing notification path prove one genuine future event causes one
   send and, after authoritative Woo commit, one edit to the same bot/chat/
   message ID. A socket ACK alone proves neither effect.
+
+## Diagnosing a disconnect
+
+The existing status response may include
+`source_delivery_outbox.lifecycle_stream_recent_closes`: at most eight
+process-local records for authenticated stream attempts. These contain UTC
+timestamps, fixed phase and error classes, actual received close codes when
+available, and timestamps for received and locally written Ping/Pong frames.
+A completed Pong or Close write does not prove receipt by the subscriber;
+match it with the subscriber's evidence for the same interval. A missing
+close code means no code was observed in that direction, not that the peer
+sent code 1006. History empties on a producer restart. It contains no peer
+reason text, addresses, identifiers, frames, or credentials and does not
+change the durable cursor or delivery behavior.
