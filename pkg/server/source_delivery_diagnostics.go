@@ -181,7 +181,11 @@ func receiptDiagnosticReason(status int, decoded bool) string {
 // Same mutex as both legacy durable slots; fresh wall-clock evidence, no
 // product identity. This is intentionally not an invoice, PHP or fast queue.
 func (outbox *sourceDeliveryOutbox) legacyQueueSnapshotLocked() map[string]any {
-	now := outbox.now().UTC()
+	// This status path can be called for a zero-value or disabled outbox.
+	now := time.Now().UTC()
+	if outbox.now != nil {
+		now = outbox.now().UTC()
+	}
 	exact := outbox.durableLegacyQueueReadOK
 	depth := 0
 	var oldest *time.Time

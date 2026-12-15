@@ -64,3 +64,23 @@ func TestProtectedSourceQueueAggregateNoIdentifiers(t *testing.T) {
 		t.Fatal(q)
 	}
 }
+
+func TestSourceDeliveryQueueSnapshotBeforeClockConfigured(t *testing.T) {
+	outbox := &sourceDeliveryOutbox{}
+	before := time.Now().UTC()
+	snapshot := outbox.legacyQueueSnapshotLocked()
+	after := time.Now().UTC()
+
+	if snapshot["read_ok"] != false {
+		t.Fatalf("uninitialized durable read must not be reported as verified: %#v", snapshot)
+	}
+	sampledAt, ok := snapshot["sampled_at"].(time.Time)
+	if !ok || sampledAt.Before(before) || sampledAt.After(after) {
+		t.Fatalf("status sample time is not a current observation: %#v", snapshot)
+	}
+	for _, key := range []string{"depth", "oldest_enqueued_at"} {
+		if _, ok := snapshot[key]; ok {
+			t.Fatalf("uninitialized status must not invent %s: %#v", key, snapshot)
+		}
+	}
+}
