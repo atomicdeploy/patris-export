@@ -72,18 +72,22 @@ type sourceDeliveryOutbox struct {
 	// deliveredDestinationKey is process-local on purpose. After a restart an
 	// empty outbox cannot prove which receiver baseline exists, so the first
 	// observed update is safely promoted to a full snapshot again.
-	deliveredDestinationKey string
-	wake                    chan struct{}
-	now                     func() time.Time
-	retryBase               time.Duration
-	deliver                 func(appconfig.Config, updateout.Event, time.Time, time.Time) (updateout.DeliveryResult, string, error)
-	probe                   func(context.Context, appconfig.Config, *canonical.Envelope) (sourceDeliveryReceiptProbe, error)
-	productCreations        *sourceProductCreations
-	lifecycleWake           chan struct{}
-	lifecycleInFlight       bool
-	protectedInFlight       bool
-	streamWake              chan struct{}
-	streamConnected         bool
+	deliveredDestinationKey  string
+	wake                     chan struct{}
+	now                      func() time.Time
+	retryBase                time.Duration
+	deliver                  func(appconfig.Config, updateout.Event, time.Time, time.Time) (updateout.DeliveryResult, string, error)
+	probe                    func(context.Context, appconfig.Config, *canonical.Envelope) (sourceDeliveryReceiptProbe, error)
+	productCreations         *sourceProductCreations
+	lifecycleWake            chan struct{}
+	lifecycleInFlight        bool
+	protectedInFlight        bool
+	establishedPrice         *establishedPriceLane // nil without exact paired receiver enrollment
+	streamWake               chan struct{}
+	durableLegacyQueueReadOK bool
+	timelineClocks           map[string]time.Time // process-local monotonic clocks; never reconstructed after crash
+	timeline                 map[string]sourceDeliveryTimeline
+	streamConnected          bool
 }
 
 func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox, error) {
@@ -131,6 +135,15 @@ func newSourceDeliveryOutboxWithLifecycle(server *Server, path string, binding *
 	if err := outbox.load(); err != nil {
 		return nil, err
 	}
+	outbox.durableLegacyQueueReadOK = true // validated legacy state, including absent/empty file
+	outbox.loadTimeline()
+	if lane, err := openEstablishedPriceLane(path, server.Config, outbox.now); err == nil {
+		outbox.establishedPrice = lane
+	} else {
+		// Fail closed only in the optional lane, preserving legacy catalog recovery.
+		log.Print("Established Patris price lane disabled: enrollment unavailable")
+	}
+
 	if outbox.state.Active != nil && outbox.state.Active.ProtectedCreationLink && (binding == nil || binding.native == nil) {
 		return nil, errSourceProductLifecycleScope
 	}
@@ -186,6 +199,11 @@ func (outbox *sourceDeliveryOutbox) enqueueWithObservation(cfg appconfig.Config,
 	}
 	if outbox.state.Active != nil && outbox.state.Active.ProtectedCreationLink && outbox.state.DestinationKey != key {
 		return errSourceProductLifecycleScope
+	}
+	if filesystemObservation && outbox.establishedPrice != nil {
+		if err := outbox.establishedPrice.capture(event.SnapshotContract, entry.SourceObservedAt); err != nil {
+			return err
+		}
 	}
 	if filesystemObservation && cfg.SendUpdates.CaptureProductCreations {
 		// Both observations share the existing source lane, but only the catalog
@@ -251,6 +269,13 @@ func (outbox *sourceDeliveryOutbox) enqueueWithObservation(cfg appconfig.Config,
 		// still durably persist and deliver this exact event.
 		outbox.signal()
 		return err
+	}
+	if filesystemObservation {
+		queued := outbox.state.Active
+		if outbox.state.Latest != nil {
+			queued = outbox.state.Latest
+		}
+		outbox.recordTimelineLocked(queued, "queued", 0, "")
 	}
 	outbox.signal()
 	return nil
@@ -515,6 +540,10 @@ func (outbox *sourceDeliveryOutbox) start(ctx context.Context, group *sync.WaitG
 		defer group.Done()
 		outbox.run(ctx)
 	}()
+	if lane := outbox.establishedPrice; lane != nil {
+		group.Add(1)
+		go func() { defer group.Done(); lane.run(ctx) }()
+	}
 	if outbox.lifecycleWake != nil {
 		group.Add(1)
 		go func() {
@@ -571,6 +600,16 @@ func (outbox *sourceDeliveryOutbox) processOnce() (bool, time.Duration) {
 		outbox.mu.Unlock()
 		return true, sourceDeliveryRetryMaximum
 	}
+	if lane := outbox.establishedPrice; lane != nil {
+		active := outbox.state.Active
+		if active.Attempts == 0 && !active.OutcomeUnknown && active.CreationContinuation == nil {
+			input := sourceDeliveryEntryContract(active)
+			if lane.stageSuccessors(input) != nil || !lane.ordinarySuccessorReady(input) {
+				outbox.mu.Unlock()
+				return true, protectedWritePreflightRetry
+			}
+		}
+	}
 	if journal := outbox.productCreations; journal != nil && journal.lifecycle != nil && journal.lifecycle.native != nil {
 		if handled, pending, delay := outbox.processProtectedCreationLinkLocked(cfg, journal.lifecycle.native); handled {
 			outbox.mu.Unlock()
@@ -622,6 +661,12 @@ func (outbox *sourceDeliveryOutbox) processOnce() (bool, time.Duration) {
 			}
 			if confirmed {
 				outbox.applyTrackedCatalogReceiptLocked(entry, probe)
+				if lane := outbox.establishedPrice; lane != nil {
+					if err := lane.stageSuccessors(input); err != nil {
+						outbox.mu.Unlock()
+						return true, outbox.retryDelay(entry.ProbeAttempts)
+					}
+				}
 			}
 			pending, persistErr := outbox.completeActiveLocked(entry, probe.Source)
 			outbox.mu.Unlock()
@@ -724,6 +769,13 @@ func (outbox *sourceDeliveryOutbox) processOnce() (bool, time.Duration) {
 		}
 		if trackedReceiptOK {
 			outbox.applyTrackedCatalogReceiptLocked(entry, trackedReceipt)
+		}
+		if nativeComplete {
+			if lane := outbox.establishedPrice; lane != nil {
+				if err := lane.stageSuccessors(sourceDeliveryEntryContract(&entry)); err != nil {
+					return true, outbox.retryDelay(entry.Attempts)
+				}
+			}
 		}
 		pending, err := outbox.completeActiveLocked(entry, completedSource)
 		if err != nil {
@@ -844,10 +896,17 @@ func (outbox *sourceDeliveryOutbox) status() map[string]interface{} {
 		"pending":   outbox.state.Active != nil,
 		"coalesced": outbox.state.Latest != nil,
 	}
+	result["queue_snapshot"] = outbox.legacyQueueSnapshotLocked()
 	if active := outbox.state.Active; active != nil {
 		for key, value := range sourceDeliveryStatusEntry(active) {
 			result[key] = value
 		}
+	}
+	if active := outbox.timelineView(outbox.state.Active); active != nil {
+		result["active_diagnostics"] = active
+	}
+	if latest := outbox.timelineView(outbox.state.Latest); latest != nil {
+		result["latest_diagnostics"] = latest
 	}
 	if j := outbox.productCreations; j != nil && j.lifecycle != nil && j.lifecycle.stream != nil && j.lifecycle.stream.trackUpdates {
 		var observed, queued int
@@ -1010,7 +1069,9 @@ func (outbox *sourceDeliveryOutbox) migrateTransmittedContracts(cfg appconfig.Co
 
 func (outbox *sourceDeliveryOutbox) persistLocked() error {
 	outbox.state.Schema = sourceDeliveryOutboxSchema
-	return persistSourceDeliveryState(outbox.path, ".source-delivery-outbox-*.tmp", outbox.state, sourceDeliveryOutboxMaxBytes, errSourceDeliveryOutbox)
+	err := persistSourceDeliveryState(outbox.path, ".source-delivery-outbox-*.tmp", outbox.state, sourceDeliveryOutboxMaxBytes, errSourceDeliveryOutbox)
+	outbox.durableLegacyQueueReadOK = err == nil
+	return err
 }
 
 // Persist rollback-compatible source state with an atomic, synced file replace.
