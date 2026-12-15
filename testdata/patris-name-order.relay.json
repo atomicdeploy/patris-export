@@ -1,0 +1,16 @@
+[
+  {
+    "case": "relay-four-channels",
+    "sku": "113003009",
+    "name_hex": "d3a1d8a1d02034dbd4b620d3d9b8a1d6",
+    "legacy_name": "ماژول 4رله کانال",
+    "logical_name": "ماژول رله 4 کانال"
+  },
+  {
+    "case": "relay-six-channels",
+    "sku": "113003010",
+    "name_hex": "d3a1d8a1d02036dbd4b620d3d9b8a1d6",
+    "legacy_name": "ماژول 6رله کانال",
+    "logical_name": "ماژول رله 6 کانال"
+  }
+]
