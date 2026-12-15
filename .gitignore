@@ -53,6 +53,7 @@ Thumbs.db
 !testdata/patris-product-sync.synthetic.json
 !testdata/patris-product-sync.standalone.json
 !testdata/product-creation-identity-vectors.json
+!testdata/patris-name-order.relay.json
 
 # Web/Node.js
 web/node_modules/

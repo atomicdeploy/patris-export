@@ -207,7 +207,7 @@ func Patris2FaWithMappingAndRTL(value string, mapping CharMapping, rtl bool) str
 	// Step 2: Reverse Patris-encoded segments
 	// Persian characters (0x9F-0xE0) and whitespace/punctuation are stored reversed
 	// English letters are NOT reversed, allowing mixed Persian/English text
-	valueBytes = reversePatrisLines(valueBytes)
+	valueBytes = reversePatrisLines(valueBytes, rtl)
 
 	// Step 3: Map Patris bytes to UTF-8
 	var output strings.Builder
@@ -241,18 +241,94 @@ func Patris2FaWithMappingAndRTL(value string, mapping CharMapping, rtl bool) str
 
 // reversePatrisLines converts each Patris line independently so Persian
 // segments cannot move across CR/LF item boundaries.
-func reversePatrisLines(data []byte) []byte {
+func reversePatrisLines(data []byte, rtl bool) []byte {
+	reorder := func(line []byte) []byte {
+		if rtl {
+			if logical, ok := reversePatrisNumericLine(line); ok {
+				return logical
+			}
+		}
+		return reversePatrisSegments(line)
+	}
 	result := make([]byte, 0, len(data))
 	lineStart := 0
 	for index, b := range data {
 		if b != '\n' {
 			continue
 		}
-		result = append(result, reversePatrisSegments(data[lineStart:index])...)
+		result = append(result, reorder(data[lineStart:index])...)
 		result = append(result, '\n')
 		lineStart = index + 1
 	}
-	return append(result, reversePatrisSegments(data[lineStart:])...)
+	return append(result, reorder(data[lineStart:])...)
+}
+
+// reversePatrisNumericLine restores the position of embedded numbers in a
+// visual-order Persian-only line, without reversing digits within a number.
+// The legacy converter reverses Persian segments but leaves every number at
+// its visual offset. Do this before glyph mapping, which can introduce spaces
+// from contextual forms. Ambiguous punctuation or mixed scripts stay on the
+// existing conversion path.
+func reversePatrisNumericLine(data []byte) ([]byte, bool) {
+	type part struct {
+		start, end int
+		keepOrder  bool
+	}
+	var parts []part
+	var hasPersian, hasDigit bool
+	for i := 0; i < len(data); {
+		start := i
+		switch b := data[i]; {
+		case isPatrisByte(b):
+			hasPersian = true
+			for i < len(data) && isPatrisByte(data[i]) {
+				i++
+			}
+			parts = append(parts, part{start, i, false})
+		case isPatrisDigit(b):
+			hasDigit = true
+			for i++; i < len(data); i++ {
+				if isPatrisDigit(data[i]) {
+					continue
+				}
+				// A decimal, fraction, or clock separator is part of the
+				// numeric run only when a digit immediately follows it.
+				if i+1 < len(data) && isPatrisDigit(data[i+1]) &&
+					(data[i] == '.' || data[i] == ',' || data[i] == '/' || data[i] == ':') {
+					continue
+				}
+				break
+			}
+			parts = append(parts, part{start, i, true})
+		case b == ' ' || b == '\t':
+			for i < len(data) && (data[i] == ' ' || data[i] == '\t') {
+				i++
+			}
+			parts = append(parts, part{start, i, true})
+		default:
+			return nil, false
+		}
+	}
+	if !hasPersian || !hasDigit {
+		return nil, false
+	}
+
+	result := make([]byte, 0, len(data))
+	for i := len(parts) - 1; i >= 0; i-- {
+		part := parts[i]
+		if part.keepOrder {
+			result = append(result, data[part.start:part.end]...)
+			continue
+		}
+		for j := part.end - 1; j >= part.start; j-- {
+			result = append(result, data[j])
+		}
+	}
+	return result, true
+}
+
+func isPatrisDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 0xf3 && b <= 0xfc)
 }
 
 // reversePatrisSegments reverses byte segments containing Patris-encoded characters
@@ -383,10 +459,12 @@ func convertLTRVisualLineToRTL(text string) string {
 		if isSpaceWord(word) {
 			continue
 		}
-		if isPersianOrArabic(word[0]) {
-			hasPersian = true
-		} else if !isNumericWord(word) {
-			hasLatin = true
+		for _, r := range word {
+			if !unicode.IsLetter(r) {
+				continue
+			}
+			hasPersian = hasPersian || isPersianOrArabic(r)
+			hasLatin = hasLatin || unicode.Is(unicode.Latin, r)
 		}
 	}
 

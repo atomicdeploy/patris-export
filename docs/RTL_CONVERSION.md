@@ -44,6 +44,10 @@ Persian/Latin text such as:
 | --- | --- |
 | `LAN8720 ماژول شبکه` | `ماژول شبکه LAN8720` |
 
-Pure Persian text with embedded numbers is intentionally left unchanged in this
-pass. Cases such as `لیزر میلی وات ولت 5 قرمز 5 نقطه` need a more careful
-domain-specific conversion pass and remain future work.
+For raw Patris81 lines containing Persian glyphs, horizontal whitespace and
+numbers, RTL mode restores the logical position of a number while retaining the
+order of its digits. The raw relay examples now read ماژول رله 4 کانال and
+ماژول رله 6 کانال. Raw export and RTL-disabled output are unchanged. Only the
+two product-name byte fields and their expected strings are stored in the
+regression fixture. Mixed-script input and more ambiguous punctuation stay on
+the existing conversion path.
