@@ -186,9 +186,15 @@ func (outbox *sourceDeliveryOutbox) processAnchoredCreationInputLocked(cfg appco
 		}
 		// Even a successful transport response is not a native Woo marker.
 		// Only the next guarded read can advance active/latest.
+		outbox.recordTimelineLocked(active, "offer_start", 0, "")
 		answer, status, sendErr := outbox.protectedExchangeLocked(func() ([]byte, int, error) {
 			return write.write(ctx, cfg, body, creationLinkReceiptMaxBytes)
 		})
+		reason := "offer_transport_ok"
+		if sendErr != nil || status != http.StatusOK {
+			reason = sourceCreationProtectedFailure("catalog_offer_", status, answer, sendErr, creationLinkReceiptMaxBytes)
+		}
+		outbox.recordTimelineLocked(active, "offer_end", status, reason)
 		if outbox.state.Active == active && outbox.state.DestinationKey == rt.destination &&
 			(sendErr != nil || status != http.StatusOK) {
 			outbox.recordCreationFailureLocked(active, sourceCreationProtectedFailure("catalog_offer_", status, answer, sendErr, creationLinkReceiptMaxBytes))
@@ -198,13 +204,16 @@ func (outbox *sourceDeliveryOutbox) processAnchoredCreationInputLocked(cfg appco
 	if wait, ready := outbox.reserveProtectedProbeLocked(active); !ready {
 		return true, wait
 	}
+	outbox.recordTimelineLocked(active, "probe_start", 0, "")
 	status, code, err := outbox.protectedExchangeLocked(func() ([]byte, int, error) {
 		return rt.status(ctx, cfg, []byte(anchor.StatusSelectorJSON), creationLinkReceiptMaxBytes)
 	})
+	_, decodeErr := decodeSourceCreationLinkReceipt(code, status, rt.namespace, anchor)
+	outbox.recordTimelineLocked(active, "probe_end", code, receiptDiagnosticReason(code, err == nil && decodeErr == nil))
 	if err != nil || outbox.state.Active != active || outbox.state.DestinationKey != rt.destination {
 		return true, outbox.retryDelay(active.ProbeAttempts)
 	}
-	if _, err := decodeSourceCreationLinkReceipt(code, status, rt.namespace, anchor); err != nil {
+	if decodeErr != nil {
 		return true, outbox.retryDelay(active.ProbeAttempts)
 	}
 	candidate := j.state
@@ -236,6 +245,11 @@ func (outbox *sourceDeliveryOutbox) processAnchoredCreationInputLocked(cfg appco
 	}
 	if active.CreationContinuation != nil {
 		return true, outbox.advanceCreationContinuationLocked(active)
+	}
+	if lane := outbox.establishedPrice; lane != nil {
+		if err := lane.stageSuccessors(input); err != nil {
+			return true, outbox.retryDelay(active.ProbeAttempts)
+		}
 	}
 	more, err := outbox.completeActiveLocked(*active, input.Source)
 	if err != nil {
