@@ -550,7 +550,31 @@ func eventID(envelope *Envelope) string {
 	return value
 }
 
+// BindImmediateBase gives an opt-in update its own parent-bound event identity.
+// Existing event IDs and non-immediate wire modes remain unchanged.
+func BindImmediateBase(envelope *Envelope, baseRevision string) (*Envelope, error) {
+	if envelope == nil || envelope.EventType != "update" || !validSHA256Identity(baseRevision) ||
+		envelope.Source.Revision == baseRevision || len(envelope.DeletedCodes) != 0 || len(envelope.Products) == 0 ||
+		(envelope.Extensions != nil && len(*envelope.Extensions) > 0) || envelope.EventID != eventID(envelope) {
+		return nil, fmt.Errorf("invalid immediate update parent")
+	}
+	result := *envelope
+	raw, _ := json.Marshal(baseRevision)
+	extensions := JSONExtensions{"base_revision": raw}
+	result.Extensions = &extensions
+	id, err := eventIDWithBase(context.Background(), &result, baseRevision)
+	if err != nil {
+		return nil, err
+	}
+	result.EventID = id
+	return &result, nil
+}
+
 func eventIDContext(ctx context.Context, envelope *Envelope) (string, error) {
+	return eventIDWithBase(ctx, envelope, "")
+}
+
+func eventIDWithBase(ctx context.Context, envelope *Envelope, baseRevision string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -653,7 +677,15 @@ func eventIDContext(ctx context.Context, envelope *Envelope) (string, error) {
 	if err := writeStringField(`,"revision":`, envelope.Source.Revision); err != nil {
 		return "", err
 	}
-	if err := writeStringField(`},"generated_at":`, envelope.GeneratedAt); err != nil {
+	if err := write("}"); err != nil {
+		return "", err
+	}
+	if baseRevision != "" {
+		if err := writeStringField(`,"base_revision":`, baseRevision); err != nil {
+			return "", err
+		}
+	}
+	if err := writeStringField(`,"generated_at":`, envelope.GeneratedAt); err != nil {
 		return "", err
 	}
 	if err := writeStringArray(`,"products":`, hashes); err != nil {

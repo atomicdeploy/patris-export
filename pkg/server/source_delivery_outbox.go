@@ -84,6 +84,7 @@ type sourceDeliveryOutbox struct {
 	protectedInFlight       bool
 	streamWake              chan struct{}
 	streamConnected         bool
+	immediatePeer           func(context.Context, appconfig.Config, *canonical.Envelope) (immediateDelivery, error)
 }
 
 func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox, error) {
@@ -102,7 +103,11 @@ func newSourceDeliveryOutbox(server *Server, path string) (*sourceDeliveryOutbox
 			if stream != nil && stream.notifyTelegram {
 				binding.channels = []string{"telegram"}
 			}
-			return newSourceDeliveryOutboxWithLifecycle(server, path, binding)
+			outbox, err := newSourceDeliveryOutboxWithLifecycle(server, path, binding)
+			if err == nil && outbox != nil {
+				outbox.immediatePeer = enrolledImmediatePeer
+			}
+			return outbox, err
 		}
 		if lifecycleStreamEnabled(cfg.SendUpdates) || lifecycleStreamTelegramRequested(cfg.SendUpdates) ||
 			(cfg.SendUpdates.LifecycleStream != nil && (cfg.SendUpdates.LifecycleStream.TrackWooEvidence || cfg.SendUpdates.LifecycleStream.StageTrackedWoo)) {
@@ -187,6 +192,30 @@ func (outbox *sourceDeliveryOutbox) enqueueWithObservation(cfg appconfig.Config,
 	if outbox.state.Active != nil && outbox.state.Active.ProtectedCreationLink && outbox.state.DestinationKey != key {
 		return errSourceProductLifecycleScope
 	}
+	if cfg.SendUpdates.SingleWooDelta {
+		// Do not touch the live protected journal or replace/coalesce an occupied
+		// queue slot. Returning an error leaves the watcher baseline unadvanced.
+		if !filesystemObservation || !creationLinkEnabled(cfg.SendUpdates) ||
+			outbox.productCreations == nil || outbox.productCreations.state.NativeHead == nil {
+			return errSourceProductLifecycleScope
+		}
+		parent, ok := outbox.productCreations.state.NativeHead.snapshot()
+		if !ok {
+			return errSourceProductLifecycleScope
+		}
+		store := nativeImmediateStore{outbox: outbox, destination: key, source: parent.Source.ID, dataset: parent.Source.Dataset}
+		journal, e := store.readLocked()
+		if e != nil {
+			return e
+		}
+		if journal.Base != nil {
+			parent = journal.Base
+		}
+		if !singleWooCostStockDelta(cfg.SendUpdates, event, parent, journal.Pending) {
+			return errSourceProductLifecycleScope
+		}
+		return store.retainSingleWooDeltaLocked(parent, event.Contract)
+	}
 	if filesystemObservation && cfg.SendUpdates.CaptureProductCreations {
 		// Both observations share the existing source lane, but only the catalog
 		// slot may coalesce. A retry after successful creation persistence is
@@ -208,6 +237,9 @@ func (outbox *sourceDeliveryOutbox) enqueueWithObservation(cfg appconfig.Config,
 		// callback. Never let that callback establish a new receiver with a
 		// delta: the snapshot is already attached to the event and is the only
 		// safe first baseline for this destination.
+		if cfg.SendUpdates.SingleWooDelta {
+			return errSourceProductLifecycleScope
+		}
 		entry, err = sourceDeliverySnapshotFallback(event, preparedAt, queuedAt)
 		if err != nil {
 			return err
@@ -542,6 +574,9 @@ func (outbox *sourceDeliveryOutbox) run(ctx context.Context) {
 		retry = nil
 		for {
 			pending, delay := outbox.processOnce()
+			if !pending && delay == 0 {
+				pending, delay = outbox.processSingleWooOnce(ctx)
+			}
 			if !pending && delay == 0 {
 				pending, delay = outbox.processTrackedWooOnce(ctx)
 			}

@@ -22,7 +22,20 @@ import (
 	"github.com/atomicdeploy/patris-export/pkg/recordsink"
 )
 
+// SingleWooPeerConfig pins the exact machine source and canonical receiver.
+// Missing or mismatched enrollment never enables the alternate transport.
+type SingleWooPeerConfig struct {
+	Apply       bool   `json:"apply,omitempty" yaml:"apply,omitempty" toml:"apply,omitempty"`
+	SourceID    string `json:"source_id" yaml:"source_id" toml:"source_id"`
+	Dataset     string `json:"dataset" yaml:"dataset" toml:"dataset"`
+	ReceiverURL string `json:"receiver_url" yaml:"receiver_url" toml:"receiver_url"`
+}
 type Config struct {
+	SingleWooPeer *SingleWooPeerConfig `json:"single_woo_peer,omitempty" yaml:"single_woo_peer,omitempty" toml:"single_woo_peer,omitempty"`
+
+	// SingleWooDelta limits ordinary delivery to the enrolled single Patris source and Woo receiver.
+	// It never promotes an ordinary update into a full catalog snapshot.
+	SingleWooDelta          bool                   `json:"single_woo_delta,omitempty" yaml:"single_woo_delta,omitempty" toml:"single_woo_delta,omitempty"`
 	Enabled                 bool                   `json:"enabled" yaml:"enabled" toml:"enabled"`
 	URL                     string                 `json:"url,omitempty" yaml:"url,omitempty" toml:"url,omitempty"`
 	Method                  string                 `json:"method,omitempty" yaml:"method,omitempty" toml:"method,omitempty"`
