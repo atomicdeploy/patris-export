@@ -23,23 +23,41 @@ import (
 )
 
 type Config struct {
-	Enabled                 bool                   `json:"enabled" yaml:"enabled" toml:"enabled"`
-	URL                     string                 `json:"url,omitempty" yaml:"url,omitempty" toml:"url,omitempty"`
-	Method                  string                 `json:"method,omitempty" yaml:"method,omitempty" toml:"method,omitempty"`
-	Format                  string                 `json:"format,omitempty" yaml:"format,omitempty" toml:"format,omitempty"`
-	Mode                    string                 `json:"mode,omitempty" yaml:"mode,omitempty" toml:"mode,omitempty"`
-	Initial                 bool                   `json:"initial" yaml:"initial" toml:"initial"`
-	AllowRaw                bool                   `json:"allow_raw,omitempty" yaml:"allow_raw,omitempty" toml:"allow_raw,omitempty"`
-	RequireContract         bool                   `json:"require_contract,omitempty" yaml:"require_contract,omitempty" toml:"require_contract,omitempty"`
-	CaptureProductCreations bool                   `json:"capture_product_creations,omitempty" yaml:"capture_product_creations,omitempty" toml:"capture_product_creations,omitempty"`
-	CreationLink            *CreationLinkConfig    `json:"creation_link,omitempty" yaml:"creation_link,omitempty" toml:"creation_link,omitempty"`
-	LifecycleStream         *LifecycleStreamConfig `json:"lifecycle_stream,omitempty" yaml:"lifecycle_stream,omitempty" toml:"lifecycle_stream,omitempty"`
-	Timeout                 string                 `json:"timeout,omitempty" yaml:"timeout,omitempty" toml:"timeout,omitempty"`
-	RetryAttempts           int                    `json:"retry_attempts,omitempty" yaml:"retry_attempts,omitempty" toml:"retry_attempts,omitempty"`
-	RetryBackoff            string                 `json:"retry_backoff,omitempty" yaml:"retry_backoff,omitempty" toml:"retry_backoff,omitempty"`
-	ProductSyncSecretEnv    string                 `json:"product_sync_secret_env,omitempty" yaml:"product_sync_secret_env,omitempty" toml:"product_sync_secret_env,omitempty"`
-	Headers                 map[string]string      `json:"headers,omitempty" yaml:"headers,omitempty" toml:"headers,omitempty"`
-	Command                 []string               `json:"command,omitempty" yaml:"command,omitempty" toml:"command,omitempty"`
+	CoordinatorIngress      *CoordinatorIngressConfig `json:"coordinator_ingress,omitempty" yaml:"coordinator_ingress,omitempty" toml:"coordinator_ingress,omitempty"`
+	Enabled                 bool                      `json:"enabled" yaml:"enabled" toml:"enabled"`
+	URL                     string                    `json:"url,omitempty" yaml:"url,omitempty" toml:"url,omitempty"`
+	Method                  string                    `json:"method,omitempty" yaml:"method,omitempty" toml:"method,omitempty"`
+	Format                  string                    `json:"format,omitempty" yaml:"format,omitempty" toml:"format,omitempty"`
+	Mode                    string                    `json:"mode,omitempty" yaml:"mode,omitempty" toml:"mode,omitempty"`
+	Initial                 bool                      `json:"initial" yaml:"initial" toml:"initial"`
+	AllowRaw                bool                      `json:"allow_raw,omitempty" yaml:"allow_raw,omitempty" toml:"allow_raw,omitempty"`
+	RequireContract         bool                      `json:"require_contract,omitempty" yaml:"require_contract,omitempty" toml:"require_contract,omitempty"`
+	CaptureProductCreations bool                      `json:"capture_product_creations,omitempty" yaml:"capture_product_creations,omitempty" toml:"capture_product_creations,omitempty"`
+	CreationLink            *CreationLinkConfig       `json:"creation_link,omitempty" yaml:"creation_link,omitempty" toml:"creation_link,omitempty"`
+	LifecycleStream         *LifecycleStreamConfig    `json:"lifecycle_stream,omitempty" yaml:"lifecycle_stream,omitempty" toml:"lifecycle_stream,omitempty"`
+	Timeout                 string                    `json:"timeout,omitempty" yaml:"timeout,omitempty" toml:"timeout,omitempty"`
+	RetryAttempts           int                       `json:"retry_attempts,omitempty" yaml:"retry_attempts,omitempty" toml:"retry_attempts,omitempty"`
+	RetryBackoff            string                    `json:"retry_backoff,omitempty" yaml:"retry_backoff,omitempty" toml:"retry_backoff,omitempty"`
+	ProductSyncSecretEnv    string                    `json:"product_sync_secret_env,omitempty" yaml:"product_sync_secret_env,omitempty" toml:"product_sync_secret_env,omitempty"`
+	Headers                 map[string]string         `json:"headers,omitempty" yaml:"headers,omitempty" toml:"headers,omitempty"`
+	Command                 []string                  `json:"command,omitempty" yaml:"command,omitempty" toml:"command,omitempty"`
+}
+
+// CoordinatorIngressConfig enables the outward source-only handoff. No
+// destination status, retries, product owner IDs, or credential values live here.
+type CoordinatorIngressConfig struct {
+	Enabled                  bool   `json:"enabled" yaml:"enabled" toml:"enabled"`
+	URL                      string `json:"url" yaml:"url" toml:"url"`
+	SourceID                 string `json:"source_id" yaml:"source_id" toml:"source_id"`
+	Dataset                  string `json:"dataset" yaml:"dataset" toml:"dataset"`
+	InitialRevision          string `json:"initial_revision" yaml:"initial_revision" toml:"initial_revision"`
+	TLSSPKISHA256            string `json:"tls_spki_sha256" yaml:"tls_spki_sha256" toml:"tls_spki_sha256"`
+	TLSClientIdentityFileEnv string `json:"tls_client_identity_file_env" yaml:"tls_client_identity_file_env" toml:"tls_client_identity_file_env"`
+	TokenEnv                 string `json:"token_env" yaml:"token_env" toml:"token_env"`
+	ReadTokenEnv             string `json:"read_token_env" yaml:"read_token_env" toml:"read_token_env"`
+	AckPublicKey             string `json:"ack_public_key" yaml:"ack_public_key" toml:"ack_public_key"`
+	StockFactSignerFileEnv   string `json:"stock_fact_signer_file_env,omitempty" yaml:"stock_fact_signer_file_env,omitempty" toml:"stock_fact_signer_file_env,omitempty"`
+	StockFactPublicKey       string `json:"stock_fact_public_key,omitempty" yaml:"stock_fact_public_key,omitempty" toml:"stock_fact_public_key,omitempty"`
 }
 
 // CreationLinkConfig is an explicit enrollment of one existing protected
@@ -244,6 +262,9 @@ func Dispatch(ctx context.Context, cfg Config, event Event) error {
 // DispatchWithResult sends through the shared HTTP/command update path and
 // returns product-sync receiver state when the destination supplies it.
 func DispatchWithResult(ctx context.Context, cfg Config, event Event) (DeliveryResult, error) {
+	if cfg.CoordinatorIngress != nil && cfg.CoordinatorIngress.Enabled {
+		return DeliveryResult{}, errors.New("direct catalog dispatch is disabled for coordinator handoff mode")
+	}
 	cfg = Normalize(cfg)
 	if !cfg.Enabled {
 		return DeliveryResult{}, nil
