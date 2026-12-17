@@ -342,6 +342,7 @@ func (s *Server) setupRoutes() {
 	s.router.HandleFunc("/api/records", s.handleGetRecords).Methods("GET")
 	s.router.HandleFunc("/api/records.{format:json|csv|xlsx|xlsm|xltm}", s.handleGetRecords).Methods("GET")
 	s.router.HandleFunc("/api/products", s.handleGetProducts).Methods("GET")
+	s.router.HandleFunc("/api/coordinator/v1/products/{sku}", s.handleCoordinatorSourceProduct).Methods("GET")
 	s.router.HandleFunc("/api/products.{format:json|csv|xlsx|xlsm|xltm}", s.handleGetProducts).Methods("GET")
 	s.router.HandleFunc("/api/categories", s.handleGetCategories).Methods("GET")
 	s.router.HandleFunc("/api/product-sync", s.handleGetProductSyncContract).Methods("GET")
@@ -713,6 +714,7 @@ func preserveBrowserProtectedConfig(cfg, protected appconfig.Config) appconfig.C
 	cfg.SendUpdates.Command = protected.SendUpdates.Command
 	cfg.SendUpdates.CaptureProductCreations = protected.SendUpdates.CaptureProductCreations
 	cfg.SendUpdates.CreationLink = protected.SendUpdates.CreationLink
+	cfg.SendUpdates.CoordinatorIngress = protected.SendUpdates.CoordinatorIngress
 	cfg.SendUpdates.LifecycleStream = protected.SendUpdates.LifecycleStream
 	cfg.Edge.TargetURL = preserveBrowserURL(cfg.Edge.TargetURL, protected.Edge.TargetURL)
 	cfg.Edge.Token = protected.Edge.Token
@@ -930,6 +932,9 @@ func sourceDeliveryRuntimeKey(cfg appconfig.Config) string {
 }
 
 func validateRuntimeConfigTransition(previous, current appconfig.Config, hadPrevious bool) error {
+	if hadPrevious && !sameCoordinatorEnrollment(previous.SendUpdates.CoordinatorIngress, current.SendUpdates.CoordinatorIngress) {
+		return fmt.Errorf("coordinator producer enrollment requires a restart")
+	}
 	if hadPrevious && !sameRuntimeDatabasePath(previous.Database.Path, current.Database.Path) {
 		return fmt.Errorf("database.path cannot be changed while the server is running; restart with the desired source")
 	}
@@ -1957,6 +1962,10 @@ func (s *Server) handlePostRefreshWait(w http.ResponseWriter, r *http.Request, s
 	}
 
 	cfg := s.Config()
+	if coordinatorIngressOn(cfg.SendUpdates) {
+		writeRefreshWaitError(w, http.StatusConflict, false, "", "coordinator_handoff_only")
+		return
+	}
 	deliveryConfig := updateout.Normalize(cfg.SendUpdates)
 	if !deliveryConfig.Enabled ||
 		deliveryConfig.Format != "json" ||
@@ -2618,7 +2627,7 @@ func (s *Server) broadcastUpdateContext(ctx context.Context, observedAt ...time.
 	if sourceEvent {
 		captureObserved = observed
 	}
-	result, err := s.recordResultWithObservation(ctx, s.recordOptions(), captureObserved, sourceEvent)
+	result, err := s.recordResultWithObservation(ctx, s.observedDeliveryOptions(sourceEvent), captureObserved, sourceEvent)
 	if err != nil {
 		s.recordPreDispatchFailure("update", "source_prepare", preparedAt, err)
 		log.Printf("Failed to read records: %v", err)
@@ -2651,7 +2660,7 @@ func (s *Server) broadcastUpdateContext(ctx context.Context, observedAt ...time.
 			go s.broadcastProcessInfo()
 			return err
 		}
-	} else if changed {
+	} else if changed || (sourceEvent && coordinatorIngressOn(cfg.SendUpdates)) {
 		if contractChanged && added+modified+deleted == 0 {
 			log.Printf("Catalog structure changed without product-row changes")
 		}
@@ -2762,7 +2771,7 @@ func (s *Server) dispatchSourceSnapshotWithTracking(ctx context.Context, prepare
 	if len(observedAt) != 0 && !observedAt[0].IsZero() {
 		captureObserved = observed
 	}
-	viewerResult, err := s.recordResultWithObservation(ctx, s.recordOptions(), captureObserved, realFileChange)
+	viewerResult, err := s.recordResultWithObservation(ctx, s.observedDeliveryOptions(!captureObserved.IsZero()), captureObserved, realFileChange)
 	if err != nil {
 		s.recordPreDispatchFailure("initial", failureStage, preparedAt, err)
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -2794,6 +2803,15 @@ func (s *Server) dispatchUpdateEvent(event updateout.Event, preparedAt time.Time
 func (s *Server) dispatchUpdateObservation(event updateout.Event, preparedAt time.Time, filesystemObservation bool) error {
 	operationConfig := s.Config()
 	cfg := operationConfig.SendUpdates
+	if coordinatorIngressOn(cfg) {
+		if !filesystemObservation {
+			return nil
+		}
+		if s.sourceDeliveryOutbox == nil || s.sourceDeliveryOutbox.coordinator == nil || !canonicalSourceDeliveryEvent(event) {
+			return errCoordinatorProducer
+		}
+		return s.sourceDeliveryOutbox.coordinator.observe(event.SnapshotContract, sourceObservationTime(preparedAt, []time.Time{event.SourceObservedAt}))
+	}
 	if !cfg.Enabled {
 		return nil
 	}
@@ -3818,9 +3836,21 @@ func sourceObservationTime(preparedAt time.Time, candidates []time.Time) time.Ti
 // delivery configurations whose correctness depends on OS source events. The
 // product-sync secret also selects this lane even when a legacy config omitted
 // require_contract.
+func coordinatorIngressOn(delivery updateout.Config) bool {
+	return delivery.CoordinatorIngress != nil && delivery.CoordinatorIngress.Enabled
+}
+
+func (s *Server) observedDeliveryOptions(sourceObservation bool) recordpipe.Options {
+	options := s.recordOptions()
+	if sourceObservation && coordinatorIngressOn(s.Config().SendUpdates) {
+		options.CatalogProvider = localPatrisCaptureProvider{}
+	}
+	return options
+}
+
 func EventDeliveryRequiresWatch(cfg appconfig.Config) bool {
 	delivery := updateout.Normalize(cfg.SendUpdates)
-	return delivery.Enabled && cfg.Canonical.Enabled && canonicalDeliveryConfigured(delivery)
+	return delivery.Enabled && cfg.Canonical.Enabled && (canonicalDeliveryConfigured(delivery) || coordinatorIngressOn(delivery))
 }
 
 func canonicalDeliveryConfigured(delivery updateout.Config) bool {
@@ -3834,7 +3864,7 @@ func ValidateEventDeliveryWatch(watching bool, cfg appconfig.Config) error {
 	if delivery.CaptureProductCreations && (!delivery.Enabled || !sourceDeliveryOutboxConfigured(delivery) || strings.TrimSpace(cfg.Canonical.SourceID) == "") {
 		return fmt.Errorf("product creation capture requires authenticated canonical source delivery and an explicit canonical.source_id")
 	}
-	if !delivery.Enabled || !canonicalDeliveryConfigured(delivery) {
+	if !delivery.Enabled || !(canonicalDeliveryConfigured(delivery) || coordinatorIngressOn(delivery)) {
 		return nil
 	}
 	if strings.TrimSpace(delivery.ProductSyncSecretEnv) != "" && !sourceDeliveryOutboxConfigured(delivery) {

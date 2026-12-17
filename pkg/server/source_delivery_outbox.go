@@ -65,10 +65,11 @@ type sourceDeliveryOutboxState struct {
 }
 
 type sourceDeliveryOutbox struct {
-	mu     sync.Mutex
-	server *Server
-	path   string
-	state  sourceDeliveryOutboxState
+	coordinator *coordinatorProducer
+	mu          sync.Mutex
+	server      *Server
+	path        string
+	state       sourceDeliveryOutboxState
 	// deliveredDestinationKey is process-local on purpose. After a restart an
 	// empty outbox cannot prove which receiver baseline exists, so the first
 	// observed update is safely promoted to a full snapshot again.
@@ -135,13 +136,22 @@ func newSourceDeliveryOutboxWithLifecycle(server *Server, path string, binding *
 		deliver:   server.dispatchUpdateEventNow,
 		probe:     probeSourceDeliveryReceipt,
 	}
-	if err := outbox.load(); err != nil {
-		return nil, err
+	var coordinatorErr error
+	outbox.coordinator, coordinatorErr = makeCoordinatorProducer(server.Config(), path+".coordinator-producer-v2.json")
+	if coordinatorErr != nil {
+		return nil, coordinatorErr
 	}
-	if outbox.state.Active != nil && outbox.state.Active.ProtectedCreationLink && (binding == nil || binding.native == nil) {
+	if err := outbox.load(); err != nil {
+		if outbox.coordinator == nil {
+			return nil, err
+		}
+		outbox.state = sourceDeliveryOutboxState{Schema: sourceDeliveryOutboxSchema}
+		log.Print("Legacy destination journal unavailable; coordinator producer stays isolated")
+	}
+	if outbox.coordinator == nil && outbox.state.Active != nil && outbox.state.Active.ProtectedCreationLink && (binding == nil || binding.native == nil) {
 		return nil, errSourceProductLifecycleScope
 	}
-	if binding != nil && binding.native != nil && outbox.state.Active != nil && outbox.state.DestinationKey != binding.native.destination {
+	if outbox.coordinator == nil && binding != nil && binding.native != nil && outbox.state.Active != nil && outbox.state.DestinationKey != binding.native.destination {
 		return nil, errSourceProductLifecycleScope
 	}
 	cfg := server.Config()
@@ -161,7 +171,7 @@ func newSourceDeliveryOutboxWithLifecycle(server *Server, path string, binding *
 			outbox.streamWake = make(chan struct{}, 1)
 		}
 	}
-	if err := outbox.migrateTransmittedContracts(cfg); err != nil {
+	if err := outbox.migrateTransmittedContractsIfLegacy(cfg); err != nil {
 		return nil, err
 	}
 	return outbox, nil
@@ -520,7 +530,11 @@ func (outbox *sourceDeliveryOutbox) start(ctx context.Context, group *sync.WaitG
 	group.Add(1)
 	go func() {
 		defer group.Done()
-		outbox.run(ctx)
+		if outbox.coordinator != nil {
+			outbox.coordinator.run(ctx)
+		} else {
+			outbox.run(ctx)
+		}
 	}()
 	if outbox.lifecycleWake != nil {
 		group.Add(1)
@@ -851,6 +865,9 @@ func (outbox *sourceDeliveryOutbox) status() map[string]interface{} {
 		"pending":   outbox.state.Active != nil,
 		"coalesced": outbox.state.Latest != nil,
 	}
+	if outbox.coordinator != nil {
+		result["coordinator_producer"] = outbox.coordinator.status()
+	}
 	if active := outbox.state.Active; active != nil {
 		for key, value := range sourceDeliveryStatusEntry(active) {
 			result[key] = value
@@ -1040,6 +1057,12 @@ func validateSourceDeliveryOutboxState(state sourceDeliveryOutboxState) error {
 	return nil
 }
 
+func (outbox *sourceDeliveryOutbox) migrateTransmittedContractsIfLegacy(cfg appconfig.Config) error {
+	if outbox.coordinator != nil {
+		return nil
+	}
+	return outbox.migrateTransmittedContracts(cfg)
+}
 func (outbox *sourceDeliveryOutbox) migrateTransmittedContracts(cfg appconfig.Config) error {
 	if outbox.state.Active == nil {
 		return nil

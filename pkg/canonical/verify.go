@@ -74,6 +74,8 @@ func VerifySnapshotJSON(data []byte) (*Envelope, VerificationSummary, error) {
 	return &envelope, verificationSummary(&envelope), nil
 }
 
+// VerifyUniqueJSONFields rejects repeated exact member names in a bounded wire object.
+func VerifyUniqueJSONFields(data []byte) error { return rejectDuplicateJSONFields(data) }
 func rejectDuplicateJSONFields(data []byte) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
