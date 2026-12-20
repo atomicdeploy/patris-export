@@ -7,7 +7,8 @@ param(
     [Parameter(Mandatory=$true)][string]$Reader,
     [Parameter(Mandatory=$true)][string]$ReaderSha256,
     [Parameter(Mandatory=$true)][string]$Config,
-    [Parameter(Mandatory=$true)][DateTimeOffset]$StartAt
+    [Parameter(Mandatory=$true)][DateTimeOffset]$StartAt,
+    [string]$ExpectedDisabledTaskSha256
 )
 $ErrorActionPreference = 'Stop'
 # Emits a reviewable, disabled proposal only. No registration, enabling, start,
@@ -25,7 +26,20 @@ function Xml-Escape([string]$Value) { return [Security.SecurityElement]::Escape(
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 if ($identity.IsSystem -or $identity.IsAnonymous -or $identity.User.Value -cne $ExpectedSid) { throw 'execution_context' }
-if (Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $taskName }) { throw 'task_already_exists' }
+$lockDirectory = Join-Path $env:LOCALAPPDATA 'AtomicDeploy\PatrisExport\home-rankings'
+$existing = @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $taskName })
+if ($ExpectedDisabledTaskSha256) {
+    if ($ExpectedDisabledTaskSha256 -cnotmatch '^[0-9a-f]{64}$' -or $existing.Count -ne 1 -or
+        [string]$existing[0].State -cne 'Disabled' -or $existing[0].Settings.Enabled -or
+        [int]$existing[0].Principal.LogonType -ne 3 -or [int]$existing[0].Principal.RunLevel -ne 0 -or
+        (Test-Path -LiteralPath (Join-Path $lockDirectory 'dispatch.lock'))) { throw 'replacement_preimage' }
+    $priorUser = [string]$existing[0].Principal.UserId
+    if ($priorUser -notlike 'S-1-*') { $priorUser = ([Security.Principal.NTAccount]::new($priorUser)).Translate([Security.Principal.SecurityIdentifier]).Value }
+    $priorXml = Export-ScheduledTask -TaskName $taskName -TaskPath '\'
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try { $priorSha = -join ($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($priorXml)) | ForEach-Object { $_.ToString('x2') }) } finally { $hasher.Dispose() }
+    if ($priorUser -cne $ExpectedSid -or $priorSha -cne $ExpectedDisabledTaskSha256) { throw 'replacement_preimage' }
+} elseif ($existing.Count) { throw 'task_already_exists' }
 if ($StartAt -le [DateTimeOffset]::UtcNow) { throw 'start_boundary_must_be_future' }
 Assert-Hash $HeadlessExe $HeadlessSha256
 Assert-Hash $Reader $ReaderSha256
@@ -55,20 +69,20 @@ $xml = @"
   <RegistrationInfo><URI>$uri</URI><Description>Patris native rank-only sales feed, single fresh snapshot per cadence.</Description></RegistrationInfo>
   <Triggers><TimeTrigger><Repetition><Interval>PT1M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><StartBoundary>$start</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>
   <Principals><Principal id="Author"><UserId>$sidXml</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
-  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>false</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT1M15S</ExecutionTimeLimit><Priority>7</Priority></Settings>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>false</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT2M30S</ExecutionTimeLimit><Priority>7</Priority></Settings>
   <Actions Context="Author"><Exec><Command>$execXml</Command><Arguments>$argsXml</Arguments><WorkingDirectory>$rootXml</WorkingDirectory></Exec></Actions>
 </Task>
 "@
 # Local Windows validates the XML shape without registering it. Report any
 # missing lock directory as a future owner precondition; do not create it.
 [xml]$validated = $xml
-$lockDirectory = Join-Path $env:LOCALAPPDATA 'AtomicDeploy\PatrisExport\home-rankings'
 [ordered]@{
     schema = 'patris.sales-rankings-task-proposal.v1'
     task_name = $taskName
     installed = $false
     enabled = $false
     requires_owner_release = $true
+    replacement_of = $(if ($ExpectedDisabledTaskSha256) { $ExpectedDisabledTaskSha256 } else { $null })
     lock_directory = $lockDirectory
     lock_directory_present = [bool](Test-Path -LiteralPath $lockDirectory -PathType Container)
     pins = [ordered]@{ headless_sha256=$HeadlessSha256; reader_sha256=$ReaderSha256; runner_sha256=$runnerSha; dispatcher_sha256=$dispatcherSha; ranker_sha256=$rankerSha; config_sha256=$configSha }

@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory=$true)][string]$HeadlessSha256,
     [Parameter(Mandatory=$true)][string]$Reader,
     [Parameter(Mandatory=$true)][string]$ReaderSha256,
-    [Parameter(Mandatory=$true)][string]$Config
+    [Parameter(Mandatory=$true)][string]$Config,
+    [string]$ExpectedDisabledTaskSha256
 )
 $ErrorActionPreference = 'Stop'
 # Native source test: only an unregistered COM task object and an isolated
@@ -14,14 +15,26 @@ $ErrorActionPreference = 'Stop'
 function Assert([bool]$Condition,[string]$Reason) { if (!$Condition) { throw $Reason } }
 $taskName = 'Digitalogic-Patris-HomeSalesRankings'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-function Assert-NoTask {
+function Assert-TaskPreimage {
     $hit = Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $taskName }
-    Assert (!$hit) 'unexpected registered ranking task'
+    if (!$ExpectedDisabledTaskSha256) { Assert (!$hit) 'unexpected registered ranking task'; return }
+    Assert ($hit -and [string]$hit.State -ceq 'Disabled' -and !$hit.Settings.Enabled) 'disabled task preimage'
+    $digest = [Security.Cryptography.SHA256]::Create()
+    try { $actual = -join ($digest.ComputeHash([Text.Encoding]::UTF8.GetBytes((Export-ScheduledTask -TaskName $taskName -TaskPath '\'))) | ForEach-Object { $_.ToString('x2') }) } finally { $digest.Dispose() }
+    Assert ($actual -ceq $ExpectedDisabledTaskSha256) 'disabled task SHA unchanged'
 }
-Assert-NoTask
+Assert-TaskPreimage
 $planArgs = @{ExpectedSid=$sid;NodeExe=$NodeExe;HeadlessExe=$HeadlessExe;HeadlessSha256=$HeadlessSha256;Reader=$Reader;ReaderSha256=$ReaderSha256;Config=$Config;StartAt=[DateTimeOffset]::UtcNow.AddMinutes(10)}
+if ($ExpectedDisabledTaskSha256) { $planArgs.ExpectedDisabledTaskSha256=$ExpectedDisabledTaskSha256 }
 $plan = & (Join-Path $PSScriptRoot 'native-sales-rankings-task-plan.ps1') @planArgs | ConvertFrom-Json
 Assert ($plan.task_name -ceq $taskName -and !$plan.installed -and !$plan.enabled -and $plan.requires_owner_release) 'plan state'
+if ($ExpectedDisabledTaskSha256) {
+    Assert ($plan.replacement_of -ceq $ExpectedDisabledTaskSha256) 'replacement plan pin'
+    $wrongArgs = $planArgs.Clone(); $wrongArgs.ExpectedDisabledTaskSha256 = '0'*64
+    $refused = $false
+    try { & (Join-Path $PSScriptRoot 'native-sales-rankings-task-plan.ps1') @wrongArgs | Out-Null } catch { $refused = $_.Exception.Message -eq 'replacement_preimage' }
+    Assert $refused 'wrong disabled task preimage not refused'
+}
 $service = New-Object -ComObject 'Schedule.Service'
 $service.Connect()
 $definition = $service.NewTask(0)
@@ -34,7 +47,7 @@ if ($nativePrincipal -notlike 'S-1-*') {
 Assert ($definition.Principal.LogonType -eq 3 -and $definition.Principal.RunLevel -eq 0 -and $nativePrincipal -ceq $sid) 'native owner context'
 Assert ($definition.Triggers.Count -eq 1 -and $definition.Triggers.Item(1).Repetition.Interval -ceq 'PT1M') 'native minute cadence'
 Assert ($definition.Actions.Count -eq 1 -and [IO.Path]::GetFullPath($definition.Actions.Item(1).Path) -ieq [IO.Path]::GetFullPath($HeadlessExe)) 'native fixed headless executor'
-Assert ($definition.Settings.ExecutionTimeLimit -ceq 'PT1M15S') 'native bounded task deadline'
+Assert ($definition.Settings.ExecutionTimeLimit -ceq 'PT2M30S') 'native bounded task deadline'
 # Exercise the real PowerShell runner and existing headless executable with
 # a fake Node child that cannot reach SSH. The fixture writes only its marker
 # inside a newly created test-owned scratch directory.
@@ -82,5 +95,5 @@ process.exit(0);
     }
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir }
 }
-Assert-NoTask
+Assert-TaskPreimage
 [ordered]@{native_unregistered_plan=$true; disabled=$true; ignore_new=$true; interval='PT1M'; interactive_limited=$true; fake_wrapper_pass=$true; invalid_pins_refused=$true; task_registered=$false; network_attempted=$false; lock_directory_present=$plan.lock_directory_present} | ConvertTo-Json -Compress

@@ -89,7 +89,7 @@ coherent local Wraz content identity and the rank contract scope.
 Run the focused invariant tests directly:
 `node --test scripts/reporting/native-sales-rankings.test.cjs`.
 
-## Optional publisher dispatcher, not installed
+## Dedicated publisher dispatcher
 
 The separately approved Office receiver command is the fixed
 `/usr/bin/php /opt/digitalogic/home-rankings/ops/home-rankings/receive-sales.php`
@@ -97,7 +97,13 @@ on the existing `root@office.digitalogic.ir` SSH profile, without overriding
 its configured port. The other Office hostname is not the WordPress host
 and does not carry this receiver. The
 dispatcher has no configurable remote host, command, filename, or shell
-interpolation. It does not open a second source, legacy Commerce Mesh,
+interpolation. Before reading any source data it verifies the effective
+SSH host/user/port (`office.digitalogic.ir`, `root`, 22), then checks the
+receiver's installed SHA-256 and exact owner/group/mode of the receiver and
+the protected destination directory with a fixed, input-free remote read.
+Successful SSH authentication alone is never permission to send; absent,
+different or inaccessible receiver identity blocks the source read and
+transfer. It does not open a second source, legacy Commerce Mesh,
 public HTTP API or receipt-replay queue. It receives native rank-only data
 in process, checks the entire closed payload and actual UTC clock, and
 sends the one compact LF-terminated JSON byte sequence only on SSH stdin.
@@ -122,8 +128,9 @@ The callable is `native-sales-rankings-dispatcher.cjs`, requires explicit
 `--execute` followed by the same five arguments as the read-only ranker,
 and must run under the existing interactive Windows owner after receiver
 readiness and an explicit production publication window. It reserves no
-new role or key. Read maximum 39 s, SSH maximum 15 s, whole pre-transfer
-budget 55 s, single SSH call only, no parallel cycle. Native SSH uses the
+new role or key. Effective profile check 5 s, receiver check 12 s, native
+read 60 s, transfer 25 s and whole dispatcher budget 115 s. There is only
+one data-bearing SSH call per cycle, no parallel cycle. Native SSH uses the
 existing user identity and known-host handling, noninteractive with no
 PTY. The owner must first create and restrict the fixed local directory
 `%LOCALAPPDATA%/AtomicDeploy/PatrisExport/home-rankings`; the dispatcher
@@ -135,7 +142,9 @@ dispatcher stores no prior payload or replay instruction. Normal path
 removes only its own marker. After a validated successful receipt it
 atomically retains the same four safe fields in the protected
 `last-published.json` (file flush then same-directory rename), refusing
-an older/equal local timestamp or malformed previous receipt. A failure
+an older/equal local timestamp or malformed previous receipt. A private,
+atomically retained `last-attempt.json` records only the stage, UTC clock,
+elapsed time and bounded error code, not source data or SSH output. A failure
 does not replace the previous receipt. If retention itself fails after
 Office may have committed, report the local confirmation failure and
 never replay that frame. The subsequent independent cadence may make a
@@ -150,14 +159,19 @@ and exact source pins to stdout, without task registration, enabling,
 filesystem creation, source read or transport. It uses the actual
 existing HeadlessPowerShell executable pinned by the owner, current
 interactive Windows SID, LeastPrivilege, one PT1M indefinite repetition,
-IgnoreNew, a 75 s native task execution limit, distinct task name,
+IgnoreNew, a 150 s native task execution limit (headroom beyond the internal
+deadline so slow native startup does not cut an in-flight child), distinct task name,
 StartWhenAvailable, and Enabled=false. The supplied source wrapper
 `run-native-sales-rankings-dispatcher.ps1` checks the same SID and the
 exact dispatcher, ranker and config SHA pins before launching the
 explicit dispatcher. No previous Mesh or Patris task is changed. The
 publisher and Windows owner must verify the exact receiver installation,
 owner-protected local directory, task name absence, source pins and one
-first real receipt before any later task registration/enabling. If this
+first real receipt before any later task registration/enabling. For a
+previously registered disabled instance, the proposal requires the exact
+exported native task XML SHA, matching interactive limited owner, and no
+reservation lock; a mismatched or active preimage is refused. It never
+modifies the task itself. If this
 dedicated proposal is approved, rollback disables only that task, waits
 for its own bounded child/receipt disposition, and removes only its own
 exact task definition after ownership review; preserve other tasks and

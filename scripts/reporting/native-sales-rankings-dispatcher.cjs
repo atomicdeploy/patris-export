@@ -9,10 +9,14 @@ const {readSnapshot}=require('./native-sales-rankings.cjs');
 
 const SCHEMA='patris.sales-rankings.v1',ZONE='Asia/Tehran';
 const KEYS=['day','week','month','year','all'];
-const MAX_AGE_MS=180000,FUTURE_SKEW_MS=5000,CYCLE_MS=55000,READ_MS=39000,SSH_MS=15000;
+const MAX_AGE_MS=180000,FUTURE_SKEW_MS=5000,CYCLE_MS=115000,PROFILE_MS=5000,PREFLIGHT_MS=12000,READ_MS=60000,SSH_MS=25000;
 const SSH_EXE='C:\\Windows\\System32\\OpenSSH\\ssh.exe';
 const REMOTE_COMMAND='/usr/bin/php /opt/digitalogic/home-rankings/ops/home-rankings/receive-sales.php';
-const SSH_ARGS=Object.freeze(['-T','-o','BatchMode=yes','-o','ConnectTimeout=6','-o','ServerAliveInterval=4','-o','ServerAliveCountMax=2','-o','StrictHostKeyChecking=accept-new','root@office.digitalogic.ir',REMOTE_COMMAND]);
+const RECEIVER='/opt/digitalogic/home-rankings/ops/home-rankings/receive-sales.php',DESTINATION='/var/lib/digitalogic/home-rankings';
+const RECEIVER_SHA='2a6c4907f0bc0e2386b68b68d658ceb6e01265e378c7cc6e000ebf4e5e67fd9e';
+const CHECK_COMMAND="/usr/bin/sha256sum -- "+RECEIVER+" && /usr/bin/stat -c '%u:%g:%a' -- "+RECEIVER+" "+DESTINATION;
+const SSH_BASE=Object.freeze(['-T','-o','BatchMode=yes','-o','ConnectTimeout=6','-o','ServerAliveInterval=4','-o','ServerAliveCountMax=2','-o','StrictHostKeyChecking=accept-new','root@office.digitalogic.ir']);
+const SSH_ARGS=Object.freeze([...SSH_BASE,REMOTE_COMMAND]);
 const HEX=/^[0-9a-f]{64}$/;
 const SHA=v=>createHash('sha256').update(v).digest('hex');
 const isObject=v=>v!==null&&typeof v==='object'&&!Array.isArray(v)&&Object.getPrototypeOf(v)===Object.prototype;
@@ -69,6 +73,28 @@ function sshOnce(bytes,timeout,spawn=spawnSync,env=process.env){
   return spawn(SSH_EXE,[...SSH_ARGS],{input:bytes,stdio:['pipe','pipe','pipe'],shell:false,
     windowsHide:true,timeout,killSignal:'SIGKILL',maxBuffer:8192,env:nativeSshEnv(env)});
 }
+function checkedOutput(p){
+  if(!p||p.error||p.signal||p.status!==0)fail('receiver_identity_unverified');
+  const b=Buffer.isBuffer(p.stdout)?p.stdout:Buffer.from(typeof p.stdout==='string'?p.stdout:'','utf8');
+  if(b.length>16384)fail('receiver_identity_unverified');
+  const s=b.toString('utf8');if(!Buffer.from(s,'utf8').equals(b))fail('receiver_identity_unverified');
+  return s;
+}
+function checkProfile(timeout,spawn=spawnSync,env=process.env){
+  const p=spawn(SSH_EXE,['-G',...SSH_BASE],{stdio:['ignore','pipe','pipe'],shell:false,windowsHide:true,timeout,killSignal:'SIGKILL',maxBuffer:16384,env:nativeSshEnv(env)});
+  const lines=checkedOutput(p).split(/\r?\n/);
+  for(const [k,value] of [['hostname','office.digitalogic.ir'],['port','22'],['user','root']]){
+    const matches=lines.filter(x=>x.startsWith(k+' '));
+    if(matches.length!==1||matches[0]!==k+' '+value)fail('receiver_identity_unverified');
+  }
+  return true;
+}
+function checkReceiver(timeout,spawn=spawnSync,env=process.env){
+  // Fixed, read-only command on the same host; no source bytes or stdin.
+  const p=spawn(SSH_EXE,[...SSH_BASE,CHECK_COMMAND],{stdio:['ignore','pipe','pipe'],shell:false,windowsHide:true,timeout,killSignal:'SIGKILL',maxBuffer:4096,env:nativeSshEnv(env)});
+  if(checkedOutput(p)!==RECEIVER_SHA+'  '+RECEIVER+'\n0:0:644\n0:33:750\n')fail('receiver_identity_unverified');
+  return true;
+}
 function parseReceipt(p,bytes,generatedAt){
   // On nonzero/timeout/unknown stdout, custody is unconfirmed. Never echo
   // raw stdout/stderr (even on failure) and never re-send the same frame.
@@ -92,19 +118,29 @@ function parseReceipt(p,bytes,generatedAt){
 }
 function runCycle(opts,deps={}){
   const read=deps.read||readSnapshot, send=deps.send||sshOnce;
+  const profile=deps.profile||checkProfile,preflight=deps.preflight||checkReceiver,trace=deps.trace||(()=>{});
   const clock=deps.clock||(()=>new Date()),tick=deps.tick||(()=>performance.now());
   const start=tick();
   const remaining=()=>Math.floor(CYCLE_MS-(tick()-start));
   if(!Number.isFinite(start))fail('cycle_budget');
+  const mark=stage=>trace(stage,Math.max(0,Math.floor(tick()-start)));
+  const budget=max=>{const t=Math.min(max,remaining());if(!Number.isInteger(t)||t<1000)fail('cycle_budget');return t;};
+  mark('profile');
+  try{if(profile(budget(PROFILE_MS))!==true)fail('receiver_identity_unverified');}catch(e){if(e.message==='cycle_budget')throw e;fail('receiver_identity_unverified');}
+  mark('receiver_preflight');
+  try{if(preflight(budget(PREFLIGHT_MS))!==true)fail('receiver_identity_unverified');}catch(e){if(e.message==='cycle_budget')throw e;fail('receiver_identity_unverified');}
+  mark('native_read');
   let source;
-  try{source=read({...opts,timeoutMs:READ_MS});}catch{fail('source_unavailable');}
+  try{source=read({...opts,timeoutMs:budget(READ_MS)});}catch(e){if(e.message==='cycle_budget')throw e;fail('source_unavailable');}
   if(remaining()<1)fail('cycle_budget');
+  mark('snapshot_validate');
   const e=validateEnvelope(source?.envelope,clock());
   const bytes=Buffer.from(JSON.stringify(e)+'\n','utf8');
   if(bytes.length>65536)fail('snapshot_size');
-  const timeout=Math.min(SSH_MS,remaining());
-  if(!Number.isInteger(timeout)||timeout<1)fail('cycle_budget');
+  mark('transport');
+  const timeout=budget(SSH_MS);
   let p;try{p=send(bytes,timeout);}catch{fail('transport_unconfirmed');}
+  mark('receipt_check');
   return parseReceipt(p,bytes,e.generated_at);
 }
 function withLock(dir,action){
@@ -155,6 +191,24 @@ function retainReceipt(dir,receipt){
     fail('local_receipt_unconfirmed');
   }
 }
+const STAGES=new Set(['start','profile','receiver_preflight','native_read','snapshot_validate','transport','receipt_check','local_receipt','complete']);
+function retainAttempt(dir,state,stage,started,elapsed,error=null){
+  if(!['running','failed','published'].includes(state)||!STAGES.has(stage)||!Number.isFinite(utcMillis(started))||
+     !Number.isInteger(elapsed)||elapsed<0||(error!==null&&!SAFE.has(error)))fail('local_attempt_unconfirmed');
+  const file=path.join(dir,'last-attempt.json'),tmp=path.join(dir,'.attempt-'+randomBytes(16).toString('hex')+'.tmp');
+  const record={schema:'patris.sales-rankings-attempt.v1',state,stage,started_at:started,updated_at:new Date().toISOString(),elapsed_ms:elapsed,error};
+  let fd,created=false;
+  try{
+    if(fs.existsSync(file)){const st=fs.lstatSync(file);if(!st.isFile()||st.isSymbolicLink()||st.size>4096)fail('local_attempt_unconfirmed');}
+    fd=fs.openSync(tmp,'wx',0o600);created=true;
+    fs.writeFileSync(fd,JSON.stringify(record)+'\n',{encoding:'utf8'});fs.fsyncSync(fd);
+    fs.closeSync(fd);fd=undefined;fs.renameSync(tmp,file);
+  }catch{
+    if(fd!==undefined)try{fs.closeSync(fd);}catch{}
+    if(created)try{if(fs.lstatSync(tmp).isFile()&&!fs.lstatSync(tmp).isSymbolicLink())fs.unlinkSync(tmp);}catch{}
+    fail('local_attempt_unconfirmed');
+  }
+}
 function parseArgs(args){
   if(args[0]!=='--execute'||args.length!==11)fail('arguments');
   const names=['--reader','--reader-sha256','--config','--source','--language'];
@@ -169,9 +223,21 @@ function main(){
   const opts=parseArgs(process.argv.slice(2)); // explicit --execute is mandatory
   if(process.platform!=='win32'||!/^([a-z]:\\)/i.test(process.env.LOCALAPPDATA||''))fail('execution_context');
   const dir=path.join(process.env.LOCALAPPDATA,'AtomicDeploy','PatrisExport','home-rankings');
-  const receipt=withLock(dir,()=>{const published=runCycle(opts);retainReceipt(dir,published);return published;});
+  const receipt=withLock(dir,()=>{
+    const started=new Date().toISOString(),tick=performance.now();let stage='start';
+    const elapsed=()=>Math.max(0,Math.floor(performance.now()-tick));
+    const trace=s=>{stage=s;retainAttempt(dir,'running',stage,started,elapsed());};
+    try{
+      trace('start');const published=runCycle(opts,{trace});
+      trace('local_receipt');retainReceipt(dir,published);stage='complete';
+      retainAttempt(dir,'published',stage,started,elapsed());return published;
+    }catch(e){
+      try{retainAttempt(dir,'failed',stage,started,elapsed(),SAFE.has(e.message)?e.message:'dispatch_unavailable');}catch{}
+      throw e;
+    }
+  });
   process.stdout.write(JSON.stringify(receipt)+'\n');
 }
-const SAFE=new Set(['arguments','execution_context','lock_directory','lock_busy','cycle_budget','source_unavailable','snapshot_schema','snapshot_clock','snapshot_period','snapshot_rank','snapshot_unavailable','snapshot_size','transport_budget','transport_unconfirmed','receipt_invalid','local_receipt_unconfirmed']);
+const SAFE=new Set(['arguments','execution_context','lock_directory','lock_busy','cycle_budget','receiver_identity_unverified','source_unavailable','snapshot_schema','snapshot_clock','snapshot_period','snapshot_rank','snapshot_unavailable','snapshot_size','transport_budget','transport_unconfirmed','receipt_invalid','local_receipt_unconfirmed','local_attempt_unconfirmed','dispatch_unavailable']);
 if(require.main===module)try{main();}catch(e){console.error(JSON.stringify({error:SAFE.has(e.message)?e.message:'dispatch_unavailable'}));process.exitCode=1;}
-module.exports={validateEnvelope,sshOnce,parseReceipt,runCycle,withLock,retainReceipt,parseArgs,utcMillis,SSH_EXE,SSH_ARGS,REMOTE_COMMAND};
+module.exports={validateEnvelope,sshOnce,checkProfile,checkReceiver,parseReceipt,runCycle,withLock,retainReceipt,retainAttempt,parseArgs,utcMillis,SSH_EXE,SSH_ARGS,SSH_BASE,REMOTE_COMMAND,CHECK_COMMAND};
