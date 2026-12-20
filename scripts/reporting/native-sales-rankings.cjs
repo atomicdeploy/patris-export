@@ -91,7 +91,8 @@ function verifyLanguage(p){
   for(const [n,s] of Object.entries(pins))if(a[Number(n)-1]!==s)throw Error('native_type_dictionary');
 }
 function readSnapshot(opts){
-  const {reader,readerSHA,config,source,language}=opts;
+  const {reader,readerSHA,config,source,language,timeoutMs=60000}=opts;
+  if(!Number.isInteger(timeoutMs)||timeoutMs<1000||timeoutMs>60000)throw Error('native_read_timeout_bound');
   if(!/^[a-f0-9]{64}$/.test(readerSHA)||digest(reader)!==readerSHA)throw Error('reader_identity');
   const real=fs.realpathSync(source);
   if(process.platform!=='win32'||path.resolve(real).toLowerCase()!==path.resolve('C:/Patris/data4/wraz.db').toLowerCase()||path.resolve(real).toLowerCase()!==path.resolve(source).toLowerCase())throw Error('scope_not_enrolled');
@@ -99,7 +100,7 @@ function readSnapshot(opts){
   const before=fs.statSync(real),beforeSHA=digest(real);
   if(!before.isFile()||before.size>16*1024*1024)throw Error('book_bounds');
   const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!(/^(PATRIS_EXPORT_|DIGITALOGIC_|HTTP_PROXY$|HTTPS_PROXY$|ALL_PROXY$)/i.test(k))));env.NO_COLOR='1';
-  const p=spawnSync(reader,['convert',real,'--config',config,'--direct-access=false','--raw','--output=-','--format=json','--watch=false','--send-url=','--send-command=','--send-initial=false'],{env,windowsHide:true,timeout:60000,maxBuffer:160*1024*1024,encoding:'utf8',stdio:['ignore','pipe','pipe']});
+  const p=spawnSync(reader,['convert',real,'--config',config,'--direct-access=false','--raw','--output=-','--format=json','--watch=false','--send-url=','--send-command=','--send-initial=false'],{env,windowsHide:true,timeout:timeoutMs,maxBuffer:160*1024*1024,encoding:'utf8',stdio:['ignore','pipe','pipe']});
   if(p.error||p.status!==0)throw Error('native_read_failed');
   const rows=JSON.parse(p.stdout),after=fs.statSync(real);
   if(before.mtimeMs!==after.mtimeMs||before.size!==after.size||beforeSHA!==digest(real)||!Array.isArray(rows)||!rows.length||rows.length>200000)throw Error('coherent_book_required');
