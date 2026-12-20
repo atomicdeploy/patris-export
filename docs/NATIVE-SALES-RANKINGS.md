@@ -93,7 +93,9 @@ Run the focused invariant tests directly:
 
 The separately approved Office receiver command is the fixed
 `/usr/bin/php /opt/digitalogic/home-rankings/ops/home-rankings/receive-sales.php`
-on the existing `root@office.yektayar.ir` SSH route, port 8022. The
+on the existing `root@office.digitalogic.ir` SSH profile, without overriding
+its configured port. The other Office hostname is not the WordPress host
+and does not carry this receiver. The
 dispatcher has no configurable remote host, command, filename, or shell
 interpolation. It does not open a second source, legacy Commerce Mesh,
 public HTTP API or receipt-replay queue. It receives native rank-only data

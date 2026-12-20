@@ -21,7 +21,7 @@ test('fixed one-shot argv, exact LF bytes, privacy and verified receipt; no shel
    return sshOnce(bytes,t,(exe,args,options)=>{
      assert.equal(exe,SSH_EXE);assert.deepEqual(args,SSH_ARGS);
      assert.equal(args.at(-1),REMOTE_COMMAND);
-     assert.equal(args.at(-2),'root@office.yektayar.ir');
+     assert.equal(args.at(-2),'root@office.digitalogic.ir');assert.ok(!args.includes('-p'));
      assert.equal(options.shell,false);assert.equal(options.windowsHide,true);assert.equal(options.timeout,15000);
      assert.equal(options.killSignal,'SIGKILL');assert.deepEqual(options.stdio,['pipe','pipe','pipe']);
      assert.equal(options.env.USERPROFILE,'x');assert.ok(!('DIGITALOGIC_PRODUCT_SYNC_SECRET'in options.env));

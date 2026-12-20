@@ -12,7 +12,7 @@ const KEYS=['day','week','month','year','all'];
 const MAX_AGE_MS=180000,FUTURE_SKEW_MS=5000,CYCLE_MS=55000,READ_MS=39000,SSH_MS=15000;
 const SSH_EXE='C:\\Windows\\System32\\OpenSSH\\ssh.exe';
 const REMOTE_COMMAND='/usr/bin/php /opt/digitalogic/home-rankings/ops/home-rankings/receive-sales.php';
-const SSH_ARGS=Object.freeze(['-T','-p','8022','-o','BatchMode=yes','-o','ConnectTimeout=6','-o','ServerAliveInterval=4','-o','ServerAliveCountMax=2','-o','StrictHostKeyChecking=accept-new','root@office.yektayar.ir',REMOTE_COMMAND]);
+const SSH_ARGS=Object.freeze(['-T','-o','BatchMode=yes','-o','ConnectTimeout=6','-o','ServerAliveInterval=4','-o','ServerAliveCountMax=2','-o','StrictHostKeyChecking=accept-new','root@office.digitalogic.ir',REMOTE_COMMAND]);
 const HEX=/^[0-9a-f]{64}$/;
 const SHA=v=>createHash('sha256').update(v).digest('hex');
 const isObject=v=>v!==null&&typeof v==='object'&&!Array.isArray(v)&&Object.getPrototypeOf(v)===Object.prototype;
